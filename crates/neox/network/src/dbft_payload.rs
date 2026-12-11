@@ -4,6 +4,7 @@ use crate::{protocol::decode_exact, DbftConsensusData, DbftMessage, DbftMessageT
 use alloy_consensus::Header as EthereumHeader;
 use alloy_primitives::{bytes::BufMut, Address, Bytes, B256};
 use alloy_rlp::{Decodable, Encodable, Header, RlpDecodable, RlpEncodable};
+use reth_ethereum_primitives::TransactionSigned;
 use reth_neox_antimev::{DecryptionShare, SignatureShare, DECRYPTION_SHARE_LEN};
 use std::{collections::HashSet, fmt};
 use thiserror::Error;
@@ -70,13 +71,22 @@ impl DbftChangeView {
     }
 }
 
-/// Primary block proposal and its ordered transaction hashes.
+/// Primary block proposal and its ordered transaction commitment.
+///
+/// Neo X Geth's V0 wire format carries ordered transaction hashes (`TxHashes`). After the
+/// `neoXPrepareRequestExtensionBlock` fork activates, the V1 format carries the full
+/// signed transactions (`Txs`) so backups can execute without a separate beacon/2 fetch.
+/// The two formats share the same wire type; the version is resolved from the dBFT extra
+/// prefix on the sealing proposal's header.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DbftPrepareRequest {
     /// Header template that will be executed and sealed after Anti-MEV processing.
     pub sealing_proposal: EthereumHeader,
-    /// Ordered transaction hashes committed by the primary.
+    /// Ordered transaction hashes committed by the primary (V0 format).
     pub transaction_hashes: Vec<B256>,
+    /// Full ordered transactions committed by the primary (V1 extension format). Only
+    /// populated when the extension fork is active at the proposal height.
+    pub transactions: Vec<TransactionSigned>,
     /// Legacy parent seal hash used before the Anti-MEV signature transition.
     pub parent_seal_hash_v0: Option<B256>,
     /// Legacy parent dBFT extra used before the Anti-MEV signature transition.
@@ -88,14 +98,24 @@ impl Decodable for DbftPrepareRequest {
         let mut payload = Header::decode_bytes(buf, true)?;
         let sealing_proposal = EthereumHeader::decode(&mut payload)?;
         let transaction_hashes = Vec::<B256>::decode(&mut payload)?;
+
+        // V1 format: full transactions follow the hash list. Peek at the next byte to
+        // distinguish a transactions list (0xc0+) from a V0 parent seal hash (B256 is
+        // 0xa0 + 32 bytes) or the end of the payload.
+        let transactions = if payload.first().is_some_and(|&b| b >= 0xc0) {
+            Vec::<TransactionSigned>::decode(&mut payload)?
+        } else {
+            Vec::new()
+        };
+
         let parent_seal_hash_v0 =
             (!payload.is_empty()).then(|| B256::decode(&mut payload)).transpose()?;
         let parent_extra =
             (!payload.is_empty()).then(|| Bytes::decode(&mut payload)).transpose()?;
         if !payload.is_empty() {
-            return Err(alloy_rlp::Error::ListLengthMismatch { expected: 4, got: 5 });
+            return Err(alloy_rlp::Error::ListLengthMismatch { expected: 5, got: 6 });
         }
-        Ok(Self { sealing_proposal, transaction_hashes, parent_seal_hash_v0, parent_extra })
+        Ok(Self { sealing_proposal, transaction_hashes, transactions, parent_seal_hash_v0, parent_extra })
     }
 }
 
@@ -105,6 +125,9 @@ impl Encodable for DbftPrepareRequest {
         Header { list: true, payload_length }.encode(out);
         self.sealing_proposal.encode(out);
         self.transaction_hashes.encode(out);
+        if !self.transactions.is_empty() {
+            self.transactions.encode(out);
+        }
         if let Some(parent_seal_hash_v0) = self.effective_parent_seal_hash() {
             parent_seal_hash_v0.encode(out);
         }
@@ -129,6 +152,7 @@ impl DbftPrepareRequest {
     fn payload_length(&self) -> usize {
         self.sealing_proposal.length() +
             self.transaction_hashes.length() +
+            if self.transactions.is_empty() { 0 } else { self.transactions.length() } +
             self.effective_parent_seal_hash().map_or(0, |hash| hash.length()) +
             self.parent_extra.as_ref().map_or(0, Encodable::length)
     }
@@ -1130,6 +1154,7 @@ mod tests {
         let proposal = DbftPrepareRequest {
             sealing_proposal: EthereumHeader { number: height, ..Default::default() },
             transaction_hashes: vec![B256::repeat_byte(0x11)],
+            transactions: Vec::new(),
             parent_seal_hash_v0: None,
             parent_extra: None,
         };
@@ -1219,6 +1244,7 @@ mod tests {
         let proposal = DbftPrepareRequest {
             sealing_proposal: EthereumHeader { number: height, ..Default::default() },
             transaction_hashes: vec![B256::repeat_byte(0x11)],
+            transactions: Vec::new(),
             parent_seal_hash_v0: None,
             parent_extra: None,
         };

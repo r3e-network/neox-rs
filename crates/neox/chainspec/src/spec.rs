@@ -92,6 +92,12 @@ impl NeoXChainSpec {
         self.is_fork_active_at_block(NeoXHardfork::AntiMev, block_number)
     }
 
+    /// Returns whether the extended `PrepareRequest` format (full transactions instead of hashes)
+    /// is active at a block height.
+    pub fn is_prepare_request_extension_active_at_block(&self, block_number: u64) -> bool {
+        self.is_fork_active_at_block(NeoXHardfork::PrepareRequestExtension, block_number)
+    }
+
     /// Returns whether strict PKCS#7 unpadding is enforced for Anti-MEV transactions at a block
     /// height.
     pub fn is_pkcs7_strict_active_at_block(&self, block_number: u64) -> bool {
@@ -141,6 +147,7 @@ impl NeoXChainSpec {
             (NeoXHardfork::Dkg, neox.dkg_block),
             (NeoXHardfork::AntiMev, neox.anti_mev_block),
             (NeoXHardfork::EthSignature, neox.eth_signature_block),
+            (NeoXHardfork::PrepareRequestExtension, neox.prepare_request_extension_block),
         ]
         .into_iter()
         .filter(|(_, block)| *block != NEOX_FORK_NEVER)

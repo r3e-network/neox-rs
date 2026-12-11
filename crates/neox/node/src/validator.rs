@@ -1221,6 +1221,7 @@ mod tests {
         let proposal = DbftPrepareRequest {
             sealing_proposal: header,
             transaction_hashes: Vec::new(),
+            transactions: Vec::new(),
             parent_seal_hash_v0: None,
             parent_extra: None,
         };
@@ -1268,6 +1269,7 @@ mod tests {
         let proposal = DbftPrepareRequest {
             sealing_proposal: anti_mev_header(),
             transaction_hashes: Vec::new(),
+            transactions: Vec::new(),
             parent_seal_hash_v0: None,
             parent_extra: None,
         };
@@ -1784,6 +1786,7 @@ mod tests {
         let proposal = DbftPrepareRequest {
             sealing_proposal: anti_mev_header(),
             transaction_hashes: Vec::new(),
+            transactions: Vec::new(),
             parent_seal_hash_v0: None,
             parent_extra: None,
         };

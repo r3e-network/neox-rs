@@ -126,6 +126,28 @@ impl ProposalTransactionSync {
         peers: impl IntoIterator<Item = B512>,
         mut local: impl FnMut(B256) -> Option<PooledTransactionVariant>,
     ) -> Result<ProposalTransactionAction, DbftProposalError> {
+        // V1 extension format: the primary embedded full transactions, so no beacon/2 fetch is
+        // needed. V0 format carries only hashes and requires pool lookup / peer recovery below.
+        if !request.transactions.is_empty() {
+            validate_proposal_transactions(&request.transactions)?;
+            let transactions = request
+                .transactions
+                .iter()
+                .map(|transaction| {
+                    Some(transaction.clone().try_into().expect("signed transaction converts to pooled variant"))
+                })
+                .collect::<Vec<_>>();
+            return self.finish_or_request(PendingProposalTransactions {
+                view,
+                proposal_hash,
+                request,
+                transactions,
+                candidates: Vec::new(),
+                attempted: HashSet::new(),
+                active: None,
+            });
+        }
+
         validate_proposal_hash_set(&request.transaction_hashes)?;
         let transactions = request
             .transaction_hashes
@@ -437,6 +459,23 @@ fn validate_proposal_hash_set(hashes: &[B256]) -> Result<(), DbftProposalError> 
     Ok(())
 }
 
+/// Validates an embedded full-transaction list from a V1 extension-format `PrepareRequest`.
+/// Reuses the same caps as the hash-list path so a V1 payload can't evade the defensive
+/// bounds via the transaction vector instead of the hash vector.
+fn validate_proposal_transactions(transactions: &[TransactionSigned]) -> Result<(), DbftProposalError> {
+    if transactions.len() > MAX_PROPOSAL_TRANSACTIONS {
+        return Err(DbftProposalError::TooManyTransactions(transactions.len()));
+    }
+    let mut unique = HashSet::with_capacity(transactions.len());
+    for transaction in transactions {
+        let hash = *transaction.tx_hash();
+        if !unique.insert(hash) {
+            return Err(DbftProposalError::DuplicateTransaction(hash));
+        }
+    }
+    Ok(())
+}
+
 /// A proposal whose transactions, EVM result, state root, and next-consensus commitments match.
 #[derive(Debug, Clone)]
 pub struct VerifiedProposal {
@@ -679,6 +718,24 @@ fn validate_transaction_hashes(
     request: &DbftPrepareRequest,
     transactions: &[TransactionSigned],
 ) -> Result<(), DbftProposalError> {
+    // V1 extension format: the primary embedded full transactions. Validate against them directly.
+    if !request.transactions.is_empty() {
+        if request.transactions.len() != transactions.len() {
+            return Err(DbftProposalError::TransactionCount {
+                expected: request.transactions.len(),
+                actual: transactions.len(),
+            });
+        }
+        for (index, (expected, transaction)) in request.transactions.iter().zip(transactions).enumerate()
+        {
+            let actual = *transaction.tx_hash();
+            if *expected.tx_hash() != actual {
+                return Err(DbftProposalError::TransactionHash { index, expected: *expected.tx_hash(), actual });
+            }
+        }
+        return Ok(());
+    }
+
     if request.transaction_hashes.len() != transactions.len() {
         return Err(DbftProposalError::TransactionCount {
             expected: request.transaction_hashes.len(),
@@ -1065,6 +1122,7 @@ mod tests {
                 ..Default::default()
             },
             transaction_hashes: Vec::new(),
+            transactions: Vec::new(),
             parent_seal_hash_v0: None,
             parent_extra: None,
         };
@@ -1089,6 +1147,7 @@ mod tests {
                 ..Default::default()
             },
             transaction_hashes: Vec::new(),
+            transactions: Vec::new(),
             parent_seal_hash_v0: None,
             parent_extra: None,
         };
@@ -1104,6 +1163,7 @@ mod tests {
         let request = DbftPrepareRequest {
             sealing_proposal: Header::default(),
             transaction_hashes: vec![B256::repeat_byte(0x11)],
+            transactions: Vec::new(),
             parent_seal_hash_v0: None,
             parent_extra: None,
         };
@@ -1118,6 +1178,7 @@ mod tests {
         let request = DbftPrepareRequest {
             sealing_proposal: Header::default(),
             transaction_hashes: Vec::new(),
+            transactions: Vec::new(),
             parent_seal_hash_v0: None,
             parent_extra: None,
         };
@@ -1162,6 +1223,7 @@ mod tests {
         let request = DbftPrepareRequest {
             sealing_proposal: Header::default(),
             transaction_hashes: vec![first_hash, second_hash],
+            transactions: Vec::new(),
             parent_seal_hash_v0: None,
             parent_extra: None,
         };
@@ -1203,6 +1265,7 @@ mod tests {
         let request = DbftPrepareRequest {
             sealing_proposal: Header::default(),
             transaction_hashes: vec![transaction_hash],
+            transactions: Vec::new(),
             parent_seal_hash_v0: None,
             parent_extra: None,
         };
@@ -1245,6 +1308,7 @@ mod tests {
         let request = DbftPrepareRequest {
             sealing_proposal: Header::default(),
             transaction_hashes: vec![hash],
+            transactions: Vec::new(),
             parent_seal_hash_v0: None,
             parent_extra: None,
         };
@@ -1279,6 +1343,7 @@ mod tests {
         let request = DbftPrepareRequest {
             sealing_proposal: Header::default(),
             transaction_hashes: vec![missing_hash],
+            transactions: Vec::new(),
             parent_seal_hash_v0: None,
             parent_extra: None,
         };
@@ -1307,6 +1372,7 @@ mod tests {
         let request = DbftPrepareRequest {
             sealing_proposal: Header::default(),
             transaction_hashes: vec![missing_hash],
+            transactions: Vec::new(),
             parent_seal_hash_v0: None,
             parent_extra: None,
         };

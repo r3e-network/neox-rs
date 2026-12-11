@@ -288,6 +288,13 @@ where
     let transactions = block.body.transactions;
     let transaction_hashes =
         transactions.iter().map(|transaction| *transaction.tx_hash()).collect::<Vec<_>>();
+    let include_transactions =
+        chain_spec.is_prepare_request_extension_active_at_block(round.height());
+    let transactions_field = if include_transactions {
+        transactions.clone()
+    } else {
+        Vec::new()
+    };
     debug!(
         target: "neox::producer",
         block_number = round.height(),
@@ -297,6 +304,7 @@ where
         blobs = block_blob_count,
         gas_used = block.header.gas_used,
         state_root = %block.header.state_root,
+        extension = include_transactions,
         "Built Neo X dBFT primary proposal"
     );
     let (parent_seal_hash_v0, parent_extra) = parent_reseal_witness(parent.header())
@@ -305,6 +313,7 @@ where
         request: DbftPrepareRequest {
             sealing_proposal: block.header,
             transaction_hashes,
+            transactions: transactions_field,
             parent_seal_hash_v0,
             parent_extra,
         },

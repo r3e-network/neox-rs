@@ -14,5 +14,8 @@ hardfork!(
         EthSignature,
         /// Enforces strict PKCS#7 unpadding for threshold-decrypted Anti-MEV payloads.
         Pkcs7Strict,
+        /// Switches `PrepareRequest` from transaction hashes to full transactions
+        /// (`neoXPrepareRequestExtensionBlock` fork).
+        PrepareRequestExtension,
     }
 );
