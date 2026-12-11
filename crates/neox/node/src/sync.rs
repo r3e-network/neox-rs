@@ -18,9 +18,12 @@ use crate::{
     DbftStateError, DkgShareEpoch, EnvelopeDkgEpoch, PrimaryProposal, PrimaryProposalAttributes,
     PrimaryProposalError, VerifiedProposal,
 };
-use alloy_consensus::Header;
-use alloy_primitives::{bytes::BytesMut, B256, B512, U256};
-use alloy_rlp::Encodable;
+use alloy_consensus::{Header, Transaction as _};
+use alloy_eips::{
+    eip4844::kzg_to_versioned_hash,
+    eip7594::{BlobTransactionSidecarVariant, CELLS_PER_EXT_BLOB},
+};
+use alloy_primitives::{Bytes, B256, B512, U256};
 use alloy_rpc_types_engine::ForkchoiceState;
 use futures::StreamExt;
 use reth_chain_state::{CanonStateNotification, CanonStateNotificationStream};
@@ -33,11 +36,12 @@ use reth_neox_consensus::SignatureScheme;
 use reth_neox_consensus_engine::NeoXConsensus;
 use reth_neox_evm::NeoXEvmConfig;
 use reth_neox_network::{
-    block_hash_announcement, transactions_response, BeaconCommand, BeaconEvent,
-    BeaconEventReceiver, BeaconLocalStatus, BeaconMessageId, BeaconProtocol, BeaconStatus,
-    DbftChangeView, DbftChangeViewReason, DbftDecodedPayload, DbftEvent, DbftEventReceiver,
-    DbftMessage, DbftMessageType, DbftPreCommit, DbftPrepareResponse, DbftProtocol,
-    DbftRecoveryRequest, NeoXSidecarStore, NewBlobsRoot, NewBlockPacket,
+    block_hash_announcement, cached_blobs_response, transactions_response, BeaconCommand,
+    BeaconEvent, BeaconEventReceiver, BeaconLocalStatus, BeaconProtocol, BeaconStatus,
+    CachedBlobsBundle, DbftChangeView, DbftChangeViewReason, DbftDecodedPayload, DbftEvent,
+    DbftEventReceiver, DbftMessage, DbftMessageType, DbftNodeInfo, DbftPreCommit,
+    DbftPrepareResponse, DbftProtocol, DbftRecoveryRequest, DbftRole, GetCachedBlobs,
+    NeoXSidecarStore, NewBlobsRoot, NewBlockPacket,
 };
 use reth_node_api::PayloadTypes;
 use reth_primitives_traits::{AlloyBlockHeader, Block as _, SealedBlock};
@@ -50,10 +54,14 @@ use std::{
     sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 use tracing::{debug, info, warn};
 
 const TRANSACTION_RESPONSE_SOFT_LIMIT: usize = 5 * 1024 * 1024;
+const MAX_CACHED_BLOB_LOOKUPS: usize = 256;
+const MAX_CACHED_BLOBS_SERVE: usize = 128;
+const CACHED_BLOBS_SOFT_RESPONSE_LIMIT: usize = 5 * 1024 * 1024;
+const MAX_CONCURRENT_CACHED_BLOB_SERVES: usize = 4;
 const PROPAGATED_BLOCK_QUEUE_CAPACITY: usize = 2;
 /// File under the node data directory caching the last verified total difficulty.
 ///
@@ -616,13 +624,14 @@ where
     let mut sidecars = SidecarSync::new(sidecar_store);
     let mut dbft_round = None;
     let proposal_evm = NeoXEvmConfig::new(Arc::clone(&chain_spec));
-    let (mut proposal_recovery, mut proposal_results_rx) = ProposalRecovery::channel(
-        provider.clone(),
-        beacon.clone(),
-        NeoXConsensus::new(Arc::clone(&chain_spec)),
-        proposal_evm.clone(),
-        Arc::clone(&chain_spec),
-    );
+    let (mut proposal_recovery, mut proposal_results_rx, mut cached_blob_results_rx) =
+        ProposalRecovery::channel(
+            provider.clone(),
+            beacon.clone(),
+            NeoXConsensus::new(Arc::clone(&chain_spec)),
+            proposal_evm.clone(),
+            Arc::clone(&chain_spec),
+        );
     let (primary_results_tx, mut primary_results_rx) = mpsc::unbounded_channel();
     let (mut anti_mev, mut reconstruction_results_rx) =
         AntiMevReconstructor::channel(provider.clone(), proposal_evm.clone());
@@ -634,6 +643,7 @@ where
     let mut maintenance = tokio::time::interval(Duration::from_secs(1));
     maintenance.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let metrics = NeoXSyncMetrics::default();
+    let cached_blob_serve_permits = Arc::new(Semaphore::new(MAX_CONCURRENT_CACHED_BLOB_SERVES));
     let mut descendant_sync_targets = DescendantSyncTargets::default();
     // Canonical head the active dBFT round was activated on. A notification that resolves to this
     // same head must not rebuild the round: the rebuild would reset in-round consensus state at an
@@ -676,6 +686,7 @@ where
     );
     active_round_head = dbft_round.is_some().then_some(initial_head.head);
     dbft_timer.reset(dbft_round.as_ref(), signer.as_ref());
+    sync_dbft_status(dbft_round.as_ref(), signer.as_ref(), &dbft, &metrics);
     // Geth's one-time DBFT.Start call asks an initial primary to propose immediately. Later
     // canonical-height resets are timer driven.
     maybe_schedule_primary_proposal(PrimaryProposalScheduleContext {
@@ -720,6 +731,7 @@ where
                     propagated_blocks: &propagated_blocks,
                     descendant_sync_targets: &mut descendant_sync_targets,
                     descendant_sync_requests: &descendant_sync_requests,
+                    cached_blob_serve_permits: &cached_blob_serve_permits,
                     metrics: &metrics,
                 });
                 metrics.beacon_peers.set(beacon.peer_count() as f64);
@@ -1042,6 +1054,25 @@ where
                     builds: &mut primary_builds,
                 });
             }
+            result = cached_blob_results_rx.recv() => {
+                let Some(result) = result else {
+                    warn!(target: "neox::validator", "Neo X CachedBlobs validation channel closed");
+                    return
+                };
+                let head = beacon.status();
+                let _ = park_local_dbft_round(
+                    descendant_sync_targets.pauses_dbft(head.head_number),
+                    &mut dbft_round,
+                    &mut active_round_head,
+                    &mut dbft_timer,
+                    signer.as_ref(),
+                    &mut primary_builds,
+                    &mut proposal_recovery,
+                    &mut verified_proposals,
+                    &mut anti_mev,
+                );
+                proposal_recovery.handle_cached_blobs_result(result, dbft_round.as_ref());
+            }
             result = reconstruction_results_rx.recv() => {
                 let Some(result) = result else {
                     warn!(target: "neox::validator", "Neo X Anti-MEV reconstruction channel closed");
@@ -1165,16 +1196,10 @@ where
                     .propagated_block
                     .filter(|_| !coalesced)
                     .map_or(0, |block| {
-                    let packet = NewBlockPacket { block, total_difficulty: status.total_difficulty };
-                    // Encode the block frame body once and fan it out as a raw frame, so broadcasting
-                    // to many peers does not deep-clone and re-RLP-encode the whole block per peer.
-                    let mut block_payload = BytesMut::new();
-                    packet.encode(&mut block_payload);
-                    beacon.broadcast(BeaconCommand::Raw {
-                        message_id: BeaconMessageId::NewBlock,
-                        payload: block_payload.freeze().into(),
-                    })
-                });
+                        let packet =
+                            NewBlockPacket { block, total_difficulty: status.total_difficulty };
+                        beacon.broadcast_new_block(&packet)
+                    });
                 info!(
                     target: "neox::sync",
                     block_number = number,
@@ -1209,7 +1234,38 @@ where
                 metrics: &metrics,
             });
         }
+        sync_dbft_status(dbft_round.as_ref(), signer.as_ref(), &dbft, &metrics);
     }
+}
+
+fn sync_dbft_status(
+    round: Option<&DbftRoundState>,
+    signer: Option<&DbftSigner>,
+    dbft: &DbftProtocol,
+    metrics: &NeoXSyncMetrics,
+) {
+    let Some(round) = round else {
+        dbft.update_status(None);
+        metrics.dbft_round_height.set(0.0);
+        metrics.dbft_round_view.set(0.0);
+        return;
+    };
+    let height = round.height();
+    let view = round.current_view();
+    let (index, role) = match signer.and_then(|signer| signer.validator_index(round.validators())) {
+        Some(idx) => {
+            let role = if usize::from(idx) == round.primary_index(view) {
+                DbftRole::Primary
+            } else {
+                DbftRole::Backup
+            };
+            (i32::from(idx), role)
+        }
+        None => (-1, DbftRole::WatchOnly),
+    };
+    dbft.update_status(Some(DbftNodeInfo { height, view, index, role }));
+    metrics.dbft_round_height.set(height as f64);
+    metrics.dbft_round_view.set(f64::from(view));
 }
 
 struct DbftEventContext<'a, Pool, Provider> {
@@ -1510,11 +1566,13 @@ fn process_dbft_messages<Pool, Provider>(
         }
         let request =
             proposal.consensus_data().map_err(|error| error.to_string()).and_then(|data| {
-                data.decoded_payload().map_err(|error| error.to_string()).and_then(|payload| {
-                    match payload {
-                        DbftDecodedPayload::PrepareRequest(request) => Ok(*request),
-                        _ => Err("accepted proposal is not a PrepareRequest".to_string()),
-                    }
+                data.decoded_payload_with_extension(
+                    chain_spec.is_prepare_request_extension_active_at_block(round.height()),
+                )
+                .map_err(|error| error.to_string())
+                .and_then(|payload| match payload {
+                    DbftDecodedPayload::PrepareRequest(request) => Ok(*request),
+                    _ => Err("accepted proposal is not a PrepareRequest".to_string()),
                 })
             });
         let request = match request {
@@ -1713,6 +1771,8 @@ fn handle_proposal_verification<Provider>(
         transactions = verified.block.body().transactions.len(),
         "Verified Neo X proposal execution and post-state commitments"
     );
+    let blob_cache = proposal_recovery.blob_cache();
+    blob_cache.lock().expect("cached blob cache lock poisoned").insert_sidecars(&verified.sidecars);
     verified_proposals.insert(verification.proposal_hash, verified);
     maybe_publish_consensus_contribution(
         round,
@@ -2566,6 +2626,9 @@ const fn proposal_rejection_reason(error: &DbftProposalError) -> DbftChangeViewR
         DbftProposalError::PoolRejection { .. } |
         DbftProposalError::UnknownTransactionResponse(_) |
         DbftProposalError::EmptyTransactionResponse(_) |
+        DbftProposalError::EmptyCachedBlobsResponse(_) |
+        DbftProposalError::UnexpectedCachedBlob(_) |
+        DbftProposalError::DuplicateCachedBlob(_) |
         DbftProposalError::WrongTransactionPeer { .. } |
         DbftProposalError::UnexpectedTransaction(_) |
         DbftProposalError::TransactionCount { .. } |
@@ -2992,7 +3055,10 @@ fn activate_dbft_round<Provider>(
         let anti_mev = chain_spec.is_anti_mev_active_at_block(next_height);
         let validator_count = validators.len();
         let mut round = DbftRoundState::new(next_height, validators, anti_mev)
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| error.to_string())?
+            .with_prepare_request_extension(
+                chain_spec.is_prepare_request_extension_active_at_block(next_height),
+            );
         if anti_mev {
             let parameters =
                 DkgParameters::new(validator_count).map_err(|error| error.to_string())?;
@@ -3064,6 +3130,7 @@ struct BeaconEventContext<'a, Pool, Provider> {
     propagated_blocks: &'a mpsc::Sender<PropagatedBlockJob>,
     descendant_sync_targets: &'a mut DescendantSyncTargets,
     descendant_sync_requests: &'a mpsc::Sender<DescendantSyncRequest>,
+    cached_blob_serve_permits: &'a Arc<Semaphore>,
     metrics: &'a NeoXSyncMetrics,
 }
 
@@ -3100,6 +3167,7 @@ fn handle_beacon_event<Pool, Provider>(
         propagated_blocks,
         descendant_sync_targets,
         descendant_sync_requests,
+        cached_blob_serve_permits,
         metrics,
     } = context;
     match event {
@@ -3230,6 +3298,28 @@ fn handle_beacon_event<Pool, Provider>(
         BeaconEvent::Transactions { peer_id, response } => {
             proposal_recovery.supply(peer_id, response, dbft_round.as_ref());
         }
+        BeaconEvent::GetCachedBlobs { peer_id, request } => {
+            if let Ok(permit) = Arc::clone(cached_blob_serve_permits).try_acquire_owned() {
+                serve_get_cached_blobs(
+                    peer_id,
+                    request,
+                    pool.clone(),
+                    proposal_recovery.blob_cache(),
+                    beacon.clone(),
+                    permit,
+                );
+            } else {
+                debug!(
+                    target: "neox::sync",
+                    %peer_id,
+                    request_id = request.request_id,
+                    "Dropped Neo X GetCachedBlobs request while serve concurrency limit is reached"
+                );
+            }
+        }
+        BeaconEvent::CachedBlobs { peer_id, response } => {
+            proposal_recovery.supply_cached_blobs(peer_id, response);
+        }
         BeaconEvent::NewBlobsRoot { peer_id, announcement } => {
             sidecars.request_announced(peer_id, announcement.block_hash, provider, beacon);
         }
@@ -3255,6 +3345,121 @@ fn handle_beacon_event<Pool, Provider>(
             debug!(target: "neox::sync", %peer_id, ?version, "Neo X beacon peer disconnected");
         }
     }
+}
+
+fn serve_get_cached_blobs<Pool>(
+    peer_id: B512,
+    request: GetCachedBlobs,
+    pool: Pool,
+    blob_cache: Arc<std::sync::Mutex<proposal_recovery::CachedBlobCache>>,
+    beacon: BeaconProtocol,
+    _permit: OwnedSemaphorePermit,
+) where
+    Pool: TransactionPool<
+            Transaction: PoolTransaction<
+                Consensus = TransactionSigned,
+                Pooled = PooledTransactionVariant,
+            >,
+        > + 'static,
+{
+    tokio::task::spawn_blocking(move || {
+        let _permit = _permit;
+        let mut deduped = Vec::with_capacity(request.hashes.len().min(MAX_CACHED_BLOB_LOOKUPS));
+        let mut seen = HashSet::new();
+        for hash in request.hashes {
+            if deduped.len() >= MAX_CACHED_BLOB_LOOKUPS {
+                break;
+            }
+            if seen.insert(hash) {
+                deduped.push(hash);
+            }
+        }
+
+        let mut bundle = CachedBlobsBundle::default();
+        let mut total_bytes = 0usize;
+        let mut remaining = HashSet::new();
+
+        if !deduped.is_empty() {
+            let cache = blob_cache.lock().expect("cached blob cache lock poisoned");
+            for hash in &deduped {
+                if bundle.blobs.len() >= MAX_CACHED_BLOBS_SERVE ||
+                    total_bytes >= CACHED_BLOBS_SOFT_RESPONSE_LIMIT
+                {
+                    break;
+                }
+                if let Some(entry) = cache.get(hash) {
+                    let item_size =
+                        entry.commitment.len() + entry.blob.len() + entry.cell_proofs.len() * 48;
+                    total_bytes = total_bytes.saturating_add(item_size);
+                    bundle.commitments.push(Bytes::copy_from_slice(entry.commitment.as_slice()));
+                    bundle.blobs.push(Bytes::copy_from_slice(entry.blob.as_slice()));
+                    bundle.proofs.extend(
+                        entry.cell_proofs.iter().map(|p| Bytes::copy_from_slice(p.as_slice())),
+                    );
+                } else {
+                    remaining.insert(*hash);
+                }
+            }
+        }
+
+        if !remaining.is_empty() &&
+            bundle.blobs.len() < MAX_CACHED_BLOBS_SERVE &&
+            total_bytes < CACHED_BLOBS_SOFT_RESPONSE_LIMIT
+        {
+            let all = pool.all_transactions();
+            let mut served_from_pool = HashSet::new();
+            'outer: for pool_tx in all.pending.into_iter().chain(all.queued) {
+                let Some(hashes) = pool_tx.transaction.blob_versioned_hashes() else {
+                    continue;
+                };
+                if !hashes.iter().any(|h| remaining.contains(h) && !served_from_pool.contains(h)) {
+                    continue;
+                }
+                let Ok(Some(sidecar)) = pool.get_blob(*pool_tx.hash()) else {
+                    continue;
+                };
+                let BlobTransactionSidecarVariant::Eip7594(eip7594) = sidecar.as_ref() else {
+                    continue;
+                };
+                for index in 0..eip7594.blobs.len() {
+                    if bundle.blobs.len() >= MAX_CACHED_BLOBS_SERVE ||
+                        total_bytes >= CACHED_BLOBS_SOFT_RESPONSE_LIMIT
+                    {
+                        break 'outer;
+                    }
+                    let Some(commitment) = eip7594.commitments.get(index) else {
+                        continue;
+                    };
+                    let Some(blob) = eip7594.blobs.get(index) else {
+                        continue;
+                    };
+                    let offset = index.saturating_mul(CELLS_PER_EXT_BLOB);
+                    let Some(proofs) = eip7594.cell_proofs.get(offset..offset + CELLS_PER_EXT_BLOB)
+                    else {
+                        continue;
+                    };
+                    let vhash = kzg_to_versioned_hash(commitment.as_slice());
+                    if remaining.remove(&vhash) && served_from_pool.insert(vhash) {
+                        let item_size = commitment.len() + blob.len() + proofs.len() * 48;
+                        total_bytes = total_bytes.saturating_add(item_size);
+                        bundle.commitments.push(Bytes::copy_from_slice(commitment.as_slice()));
+                        bundle.blobs.push(Bytes::copy_from_slice(blob.as_slice()));
+                        bundle
+                            .proofs
+                            .extend(proofs.iter().map(|p| Bytes::copy_from_slice(p.as_slice())));
+                    }
+                }
+                if remaining.is_empty() {
+                    break;
+                }
+            }
+        }
+
+        let response = cached_blobs_response(request.request_id, bundle);
+        if !beacon.send(peer_id, BeaconCommand::CachedBlobs(response)) {
+            debug!(target: "neox::sync", %peer_id, request_id = request.request_id, "Beacon peer disconnected before CachedBlobs response");
+        }
+    });
 }
 
 async fn import_propagated_block(
@@ -4536,5 +4741,98 @@ mod tests {
         assert_eq!(hash, parent_hash);
         assert_eq!(header, parent);
         assert!(propagated.is_none());
+    }
+
+    #[test]
+    fn sync_dbft_status_tracks_primary_backup_watch_only_and_parked_states() {
+        use super::sync_dbft_status;
+        use reth_neox_network::{DbftChangeView, DbftNodeInfo, DbftRole};
+
+        let mut secrets = Vec::new();
+        let mut validators = Vec::new();
+        for _ in 0..4 {
+            let mut secret = [0u8; 32];
+            secret[31] = (secrets.len() + 1) as u8;
+            let signer = DbftSigner::from_secret(&secret).unwrap();
+            validators.push(signer.account());
+            secrets.push(signer);
+        }
+        validators.sort_unstable();
+        let metrics = NeoXSyncMetrics::default();
+        let (dbft, _events) = DbftProtocol::new(9);
+        let mut round = DbftRoundState::new(10, validators.clone(), false).unwrap();
+
+        let primary_addr = round.validators()[round.primary_index(0)];
+        let primary_signer = secrets.iter().find(|s| s.account() == primary_addr).unwrap();
+        let backup_signer = secrets.iter().find(|s| s.account() != primary_addr).unwrap();
+        let outsider_signer = DbftSigner::from_secret(&[0x55; 32]).unwrap();
+
+        sync_dbft_status(Some(&round), Some(primary_signer), &dbft, &metrics);
+        assert_eq!(
+            dbft.status(),
+            Some(DbftNodeInfo {
+                height: 10,
+                view: 0,
+                index: i32::from(primary_signer.validator_index(&validators).unwrap()),
+                role: DbftRole::Primary,
+            })
+        );
+
+        sync_dbft_status(Some(&round), Some(backup_signer), &dbft, &metrics);
+        assert_eq!(
+            dbft.status(),
+            Some(DbftNodeInfo {
+                height: 10,
+                view: 0,
+                index: i32::from(backup_signer.validator_index(&validators).unwrap()),
+                role: DbftRole::Backup,
+            })
+        );
+
+        sync_dbft_status(Some(&round), Some(&outsider_signer), &dbft, &metrics);
+        assert_eq!(
+            dbft.status(),
+            Some(DbftNodeInfo { height: 10, view: 0, index: -1, role: DbftRole::WatchOnly })
+        );
+
+        sync_dbft_status(Some(&round), None, &dbft, &metrics);
+        assert_eq!(
+            dbft.status(),
+            Some(DbftNodeInfo { height: 10, view: 0, index: -1, role: DbftRole::WatchOnly })
+        );
+
+        // Quorum change view advances view and reassigns Primary/Backup roles.
+        for signer in secrets.iter().take(3) {
+            let idx = signer.validator_index(&validators).unwrap();
+            round
+                .process(Arc::new(
+                    signer
+                        .sign_message(
+                            10,
+                            idx,
+                            0,
+                            DbftMessageType::ChangeView,
+                            &DbftChangeView::new(1, DbftChangeViewReason::Timeout),
+                        )
+                        .unwrap(),
+                ))
+                .unwrap();
+        }
+        assert_eq!(round.current_view(), 1);
+        let view1_primary_addr = round.validators()[round.primary_index(1)];
+        let view1_primary = secrets.iter().find(|s| s.account() == view1_primary_addr).unwrap();
+        sync_dbft_status(Some(&round), Some(view1_primary), &dbft, &metrics);
+        assert_eq!(
+            dbft.status(),
+            Some(DbftNodeInfo {
+                height: 10,
+                view: 1,
+                index: i32::from(view1_primary.validator_index(&validators).unwrap()),
+                role: DbftRole::Primary,
+            })
+        );
+
+        sync_dbft_status(None, Some(primary_signer), &dbft, &metrics);
+        assert_eq!(dbft.status(), None);
     }
 }

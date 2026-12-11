@@ -71,22 +71,27 @@ impl DbftChangeView {
     }
 }
 
+/// Transaction commitment carried by a Neo X dBFT `PrepareRequest`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DbftPrepareRequestTransactions {
+    /// V0 format: ordered transaction hashes (`TxHashes`).
+    Hashes(Vec<B256>),
+    /// V1 extended format: full signed transactions (`Txs`).
+    Transactions(Vec<TransactionSigned>),
+}
+
 /// Primary block proposal and its ordered transaction commitment.
 ///
 /// Neo X Geth's V0 wire format carries ordered transaction hashes (`TxHashes`). After the
 /// `neoXPrepareRequestExtensionBlock` fork activates, the V1 format carries the full
-/// signed transactions (`Txs`) so backups can execute without a separate beacon/2 fetch.
-/// The two formats share the same wire type; the version is resolved from the dBFT extra
-/// prefix on the sealing proposal's header.
+/// signed transactions (`Txs`) in the same second RLP slot so backups can execute without
+/// a separate beacon fetch for non-blob transactions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DbftPrepareRequest {
     /// Header template that will be executed and sealed after Anti-MEV processing.
     pub sealing_proposal: EthereumHeader,
-    /// Ordered transaction hashes committed by the primary (V0 format).
-    pub transaction_hashes: Vec<B256>,
-    /// Full ordered transactions committed by the primary (V1 extension format). Only
-    /// populated when the extension fork is active at the proposal height.
-    pub transactions: Vec<TransactionSigned>,
+    /// Ordered transaction hashes (V0) or full signed transactions (V1).
+    pub transactions: DbftPrepareRequestTransactions,
     /// Legacy parent seal hash used before the Anti-MEV signature transition.
     pub parent_seal_hash_v0: Option<B256>,
     /// Legacy parent dBFT extra used before the Anti-MEV signature transition.
@@ -95,27 +100,7 @@ pub struct DbftPrepareRequest {
 
 impl Decodable for DbftPrepareRequest {
     fn decode(buf: &mut &[u8]) -> alloy_rlp::Result<Self> {
-        let mut payload = Header::decode_bytes(buf, true)?;
-        let sealing_proposal = EthereumHeader::decode(&mut payload)?;
-        let transaction_hashes = Vec::<B256>::decode(&mut payload)?;
-
-        // V1 format: full transactions follow the hash list. Peek at the next byte to
-        // distinguish a transactions list (0xc0+) from a V0 parent seal hash (B256 is
-        // 0xa0 + 32 bytes) or the end of the payload.
-        let transactions = if payload.first().is_some_and(|&b| b >= 0xc0) {
-            Vec::<TransactionSigned>::decode(&mut payload)?
-        } else {
-            Vec::new()
-        };
-
-        let parent_seal_hash_v0 =
-            (!payload.is_empty()).then(|| B256::decode(&mut payload)).transpose()?;
-        let parent_extra =
-            (!payload.is_empty()).then(|| Bytes::decode(&mut payload)).transpose()?;
-        if !payload.is_empty() {
-            return Err(alloy_rlp::Error::ListLengthMismatch { expected: 5, got: 6 });
-        }
-        Ok(Self { sealing_proposal, transaction_hashes, transactions, parent_seal_hash_v0, parent_extra })
+        Self::decode_inner(buf, None)
     }
 }
 
@@ -124,9 +109,9 @@ impl Encodable for DbftPrepareRequest {
         let payload_length = self.payload_length();
         Header { list: true, payload_length }.encode(out);
         self.sealing_proposal.encode(out);
-        self.transaction_hashes.encode(out);
-        if !self.transactions.is_empty() {
-            self.transactions.encode(out);
+        match &self.transactions {
+            DbftPrepareRequestTransactions::Hashes(hashes) => hashes.encode(out),
+            DbftPrepareRequestTransactions::Transactions(transactions) => transactions.encode(out),
         }
         if let Some(parent_seal_hash_v0) = self.effective_parent_seal_hash() {
             parent_seal_hash_v0.encode(out);
@@ -143,6 +128,67 @@ impl Encodable for DbftPrepareRequest {
 }
 
 impl DbftPrepareRequest {
+    /// Returns `true` when this proposal uses the V1 extended full-transaction wire format.
+    pub const fn is_extended(&self) -> bool {
+        matches!(self.transactions, DbftPrepareRequestTransactions::Transactions(_))
+    }
+
+    /// Returns the V0 transaction hashes if this proposal uses the hash-only wire format.
+    pub fn transaction_hashes(&self) -> Option<&[B256]> {
+        match &self.transactions {
+            DbftPrepareRequestTransactions::Hashes(hashes) => Some(hashes),
+            DbftPrepareRequestTransactions::Transactions(_) => None,
+        }
+    }
+
+    /// Returns the V1 full transactions if this proposal uses the extended wire format.
+    pub fn full_transactions(&self) -> Option<&[TransactionSigned]> {
+        match &self.transactions {
+            DbftPrepareRequestTransactions::Hashes(_) => None,
+            DbftPrepareRequestTransactions::Transactions(transactions) => Some(transactions),
+        }
+    }
+
+    /// Decodes a `PrepareRequest` strictly according to the active fork wire format.
+    pub fn decode_for_format(buf: &mut &[u8], extended: bool) -> alloy_rlp::Result<Self> {
+        Self::decode_inner(buf, Some(extended))
+    }
+
+    fn decode_inner(buf: &mut &[u8], extended: Option<bool>) -> alloy_rlp::Result<Self> {
+        let mut payload = Header::decode_bytes(buf, true)?;
+        let sealing_proposal = EthereumHeader::decode(&mut payload)?;
+        let transactions = match extended {
+            Some(true) => DbftPrepareRequestTransactions::Transactions(
+                Vec::<TransactionSigned>::decode(&mut payload)?,
+            ),
+            Some(false) => {
+                DbftPrepareRequestTransactions::Hashes(Vec::<B256>::decode(&mut payload)?)
+            }
+            None => {
+                let mut peek = payload;
+                let list_payload = Header::decode_bytes(&mut peek, true)?;
+                if list_payload.is_empty() {
+                    let _ = Vec::<B256>::decode(&mut payload)?;
+                    DbftPrepareRequestTransactions::Hashes(Vec::new())
+                } else if list_payload.first() == Some(&0xa0) {
+                    DbftPrepareRequestTransactions::Hashes(Vec::<B256>::decode(&mut payload)?)
+                } else {
+                    DbftPrepareRequestTransactions::Transactions(Vec::<TransactionSigned>::decode(
+                        &mut payload,
+                    )?)
+                }
+            }
+        };
+        let parent_seal_hash_v0 =
+            (!payload.is_empty()).then(|| B256::decode(&mut payload)).transpose()?;
+        let parent_extra =
+            (!payload.is_empty()).then(|| Bytes::decode(&mut payload)).transpose()?;
+        if !payload.is_empty() {
+            return Err(alloy_rlp::Error::ListLengthMismatch { expected: 4, got: 5 });
+        }
+        Ok(Self { sealing_proposal, transactions, parent_seal_hash_v0, parent_extra })
+    }
+
     /// The V0 parent seal hash actually written to the wire: the explicit value when present, or
     /// `B256::ZERO` as a placeholder whenever a parent extra witness is attached.
     fn effective_parent_seal_hash(&self) -> Option<B256> {
@@ -150,9 +196,12 @@ impl DbftPrepareRequest {
     }
 
     fn payload_length(&self) -> usize {
+        let transactions_length = match &self.transactions {
+            DbftPrepareRequestTransactions::Hashes(hashes) => hashes.length(),
+            DbftPrepareRequestTransactions::Transactions(transactions) => transactions.length(),
+        };
         self.sealing_proposal.length() +
-            self.transaction_hashes.length() +
-            if self.transactions.is_empty() { 0 } else { self.transactions.length() } +
+            transactions_length +
             self.effective_parent_seal_hash().map_or(0, |hash| hash.length()) +
             self.parent_extra.as_ref().map_or(0, Encodable::length)
     }
@@ -420,6 +469,24 @@ impl DbftRecoveryMessage {
 
     /// Adds one authenticated consensus message to the compact recovery accumulator.
     pub fn add_message(&mut self, message: &DbftMessage) -> Result<(), DbftPayloadError> {
+        self.add_message_with_extension_opt(message, None)
+    }
+
+    /// Adds one authenticated consensus message to the compact recovery accumulator, enforcing the
+    /// fork-selected `PrepareRequest` wire format.
+    pub fn add_message_with_extension(
+        &mut self,
+        message: &DbftMessage,
+        extended: bool,
+    ) -> Result<(), DbftPayloadError> {
+        self.add_message_with_extension_opt(message, Some(extended))
+    }
+
+    fn add_message_with_extension_opt(
+        &mut self,
+        message: &DbftMessage,
+        extended: Option<bool>,
+    ) -> Result<(), DbftPayloadError> {
         message.verify_witness().map_err(|error| {
             DbftPayloadError::InvalidRecoveredMessage(format!(
                 "cannot compact an unauthenticated dBFT message: {error:?}"
@@ -428,7 +495,10 @@ impl DbftRecoveryMessage {
         let data = message
             .consensus_data()
             .map_err(|error| DbftPayloadError::InvalidRecoveredMessage(error.to_string()))?;
-        let payload = data.decoded_payload()?;
+        let payload = match extended {
+            Some(extended) => data.decoded_payload_with_extension(extended)?,
+            None => data.decoded_payload()?,
+        };
         match payload {
             DbftDecodedPayload::PrepareRequest(_) => {
                 self.reject_duplicate_preparation(data.validator_index)?;
@@ -440,11 +510,13 @@ impl DbftRecoveryMessage {
                 // differing accumulated hash here — Geth tolerates it, and erroring
                 // stalls recovery entirely.
                 self.preparation_hash = Some(message.hash());
-                // Neo X Geth only retains type, view, and body in the embedded request. The
-                // outer recovery height and calculated primary restore the other two fields.
+                // Neo X Geth retains `Type`, `BlockIndex`, `ViewNumber`, and `MsgPayload` in the
+                // embedded request (`consensus/dbft/recovery_message.go`). Retaining `block_index`
+                // lets peers resolve `IsNeoXPrepareRequestExtension(BlockIndex)` when decoding V1
+                // recovery messages; `expand` restores the outer height and calculated primary.
                 self.prepare_request = Some(DbftConsensusData {
                     message_type: DbftMessageType::PrepareRequest,
-                    block_index: 0,
+                    block_index: data.block_index,
                     validator_index: 0,
                     view_number: data.view_number,
                     payload: data.payload,
@@ -844,8 +916,25 @@ pub enum DbftDecodedPayload {
 }
 
 impl DbftConsensusData {
-    /// Decodes and validates the payload selected by the outer dBFT message type.
+    /// Decodes and validates the payload selected by the outer dBFT message type without fork
+    /// context.
     pub fn decoded_payload(&self) -> Result<DbftDecodedPayload, DbftPayloadError> {
+        self.decoded_payload_inner(None)
+    }
+
+    /// Decodes and validates the payload selected by the outer dBFT message type, enforcing the
+    /// fork-selected `PrepareRequest` wire format.
+    pub fn decoded_payload_with_extension(
+        &self,
+        extended: bool,
+    ) -> Result<DbftDecodedPayload, DbftPayloadError> {
+        self.decoded_payload_inner(Some(extended))
+    }
+
+    fn decoded_payload_inner(
+        &self,
+        extended: Option<bool>,
+    ) -> Result<DbftDecodedPayload, DbftPayloadError> {
         let decoded = match self.message_type {
             DbftMessageType::ChangeView => {
                 let payload: DbftChangeView = decode_payload(&self.payload)?;
@@ -853,7 +942,13 @@ impl DbftConsensusData {
                 DbftDecodedPayload::ChangeView(payload)
             }
             DbftMessageType::PrepareRequest => {
-                DbftDecodedPayload::PrepareRequest(Box::new(decode_payload(&self.payload)?))
+                let request = match extended {
+                    Some(extended) => decode_payload_with(&self.payload, |buf| {
+                        DbftPrepareRequest::decode_for_format(buf, extended)
+                    })?,
+                    None => decode_payload(&self.payload)?,
+                };
+                DbftDecodedPayload::PrepareRequest(Box::new(request))
             }
             DbftMessageType::PrepareResponse => {
                 DbftDecodedPayload::PrepareResponse(decode_payload(&self.payload)?)
@@ -870,7 +965,13 @@ impl DbftConsensusData {
                 DbftDecodedPayload::RecoveryRequest(decode_payload(&self.payload)?)
             }
             DbftMessageType::RecoveryMessage => {
-                DbftDecodedPayload::RecoveryMessage(Box::new(decode_payload(&self.payload)?))
+                let recovery: DbftRecoveryMessage = decode_payload(&self.payload)?;
+                if let (Some(extended), Some(embedded)) = (extended, &recovery.prepare_request) {
+                    decode_payload_with(&embedded.payload, |buf| {
+                        DbftPrepareRequest::decode_for_format(buf, extended)
+                    })?;
+                }
+                DbftDecodedPayload::RecoveryMessage(Box::new(recovery))
             }
         };
         Ok(decoded)
@@ -919,6 +1020,20 @@ pub enum DbftPayloadError {
 
 fn decode_payload<T: Decodable>(payload: &[u8]) -> Result<T, DbftPayloadError> {
     decode_exact(payload).map_err(|error| DbftPayloadError::InvalidRlp(error.to_string()))
+}
+
+fn decode_payload_with<T>(
+    payload: &[u8],
+    decode: impl FnOnce(&mut &[u8]) -> alloy_rlp::Result<T>,
+) -> Result<T, DbftPayloadError> {
+    let mut slice = payload;
+    let value =
+        decode(&mut slice).map_err(|error| DbftPayloadError::InvalidRlp(error.to_string()))?;
+    if slice.is_empty() {
+        Ok(value)
+    } else {
+        Err(DbftPayloadError::InvalidRlp(alloy_rlp::Error::UnexpectedLength.to_string()))
+    }
 }
 
 fn decode_optional<T: Decodable>(buf: &mut &[u8]) -> alloy_rlp::Result<Option<T>> {
@@ -1099,11 +1214,185 @@ mod tests {
         let request = decode_payload::<DbftPrepareRequest>(&encoded).unwrap();
         assert_eq!(request.sealing_proposal.number, 42);
         assert_eq!(request.sealing_proposal.gas_limit, 30_000_000);
-        assert_eq!(request.transaction_hashes.len(), 2);
-        assert_eq!(request.transaction_hashes[0], B256::with_last_byte(0x11));
-        assert_eq!(request.transaction_hashes[1], B256::with_last_byte(0x12));
+        let hashes = request.transaction_hashes().expect("V0 hashes");
+        assert_eq!(hashes.len(), 2);
+        assert_eq!(hashes[0], B256::with_last_byte(0x11));
+        assert_eq!(hashes[1], B256::with_last_byte(0x12));
         assert!(request.parent_seal_hash_v0.is_none());
         assert!(request.parent_extra.is_none());
+    }
+
+    #[test]
+    fn v1_prepare_request_replaces_hashes_slot_and_enforces_fork() {
+        use alloy_consensus::{Signed, TxEip1559, TxEip4844, TxLegacy};
+        use alloy_primitives::{Signature, TxKind};
+        use reth_ethereum_primitives::Transaction;
+
+        let legacy = TransactionSigned::new_unhashed(
+            Transaction::Legacy(TxLegacy { nonce: 1, gas_limit: 21_000, ..Default::default() }),
+            Signature::test_signature(),
+        );
+        let eip1559 = TransactionSigned::new_unhashed(
+            Transaction::Eip1559(TxEip1559 {
+                nonce: 2,
+                gas_limit: 21_000,
+                to: TxKind::Call(Address::repeat_byte(0x22)),
+                ..Default::default()
+            }),
+            Signature::test_signature(),
+        );
+        let blob = TransactionSigned::new_unhashed(
+            Transaction::Eip4844(TxEip4844 {
+                nonce: 3,
+                gas_limit: 21_000,
+                blob_versioned_hashes: vec![B256::repeat_byte(0x01)],
+                ..Default::default()
+            }),
+            Signature::test_signature(),
+        );
+        let _ = Signed::<TxLegacy>::new_unhashed;
+
+        let txs = vec![legacy, eip1559, blob];
+        let proposal = DbftPrepareRequest {
+            sealing_proposal: EthereumHeader { number: 5, ..Default::default() },
+            transactions: DbftPrepareRequestTransactions::Transactions(txs.clone()),
+            parent_seal_hash_v0: None,
+            parent_extra: None,
+        };
+        let encoded = alloy_rlp::encode(&proposal);
+
+        // Must be a 2-element RLP list `[SealingProposal, Txs]` matching Geth
+        // `prepareRequestV1Aux`.
+        let mut outer = &encoded[..];
+        let mut inner = Header::decode_bytes(&mut outer, true).unwrap();
+        assert!(outer.is_empty());
+        let decoded_header = EthereumHeader::decode(&mut inner).unwrap();
+        let decoded_txs = Vec::<TransactionSigned>::decode(&mut inner).unwrap();
+        assert!(inner.is_empty());
+        assert_eq!(decoded_header.number, 5);
+        assert_eq!(decoded_txs, txs);
+
+        // Strict fork enforcement rejects V1 bytes as V0 and non-empty V0 bytes as V1.
+        let v1_decoded =
+            decode_payload_with(&encoded, |buf| DbftPrepareRequest::decode_for_format(buf, true))
+                .unwrap();
+        assert_eq!(v1_decoded, proposal);
+        assert!(decode_payload_with(&encoded, |buf| {
+            DbftPrepareRequest::decode_for_format(buf, false)
+        })
+        .is_err());
+
+        let v0_nonempty = DbftPrepareRequest {
+            sealing_proposal: EthereumHeader { number: 4, ..Default::default() },
+            transactions: DbftPrepareRequestTransactions::Hashes(vec![B256::repeat_byte(0x11)]),
+            parent_seal_hash_v0: Some(B256::repeat_byte(0x22)),
+            parent_extra: Some(Bytes::from_static(&[0xaa, 0xbb])),
+        };
+        let v0_encoded = alloy_rlp::encode(&v0_nonempty);
+        assert!(decode_payload_with(&v0_encoded, |buf| {
+            DbftPrepareRequest::decode_for_format(buf, true)
+        })
+        .is_err());
+        assert_eq!(
+            decode_payload_with(&v0_encoded, |buf| {
+                DbftPrepareRequest::decode_for_format(buf, false)
+            })
+            .unwrap(),
+            v0_nonempty
+        );
+
+        // Empty transaction lists share identical wire bytes across V0 and V1.
+        let v0_empty = DbftPrepareRequest {
+            sealing_proposal: EthereumHeader { number: 5, ..Default::default() },
+            transactions: DbftPrepareRequestTransactions::Hashes(Vec::new()),
+            parent_seal_hash_v0: None,
+            parent_extra: None,
+        };
+        let v1_empty = DbftPrepareRequest {
+            sealing_proposal: EthereumHeader { number: 5, ..Default::default() },
+            transactions: DbftPrepareRequestTransactions::Transactions(Vec::new()),
+            parent_seal_hash_v0: None,
+            parent_extra: None,
+        };
+        let empty_bytes = alloy_rlp::encode(&v0_empty);
+        assert_eq!(empty_bytes, alloy_rlp::encode(&v1_empty));
+        assert_eq!(
+            decode_payload_with(&empty_bytes, |buf| {
+                DbftPrepareRequest::decode_for_format(buf, true)
+            })
+            .unwrap(),
+            v1_empty
+        );
+        assert_eq!(
+            decode_payload_with(&empty_bytes, |buf| {
+                DbftPrepareRequest::decode_for_format(buf, false)
+            })
+            .unwrap(),
+            v0_empty
+        );
+    }
+
+    #[test]
+    fn recovery_preserves_prepare_request_block_index_and_roundtrips_v1() {
+        use alloy_consensus::TxEip1559;
+        use alloy_primitives::{Signature, TxKind};
+        use reth_ethereum_primitives::Transaction;
+
+        let validators = test_validators();
+        let accounts = validators.iter().map(|validator| validator.address).collect::<Vec<_>>();
+        let height = 42;
+        let view = 0;
+        let primary_index = 0;
+        let tx = TransactionSigned::new_unhashed(
+            Transaction::Eip1559(TxEip1559 {
+                nonce: 7,
+                gas_limit: 21_000,
+                to: TxKind::Call(Address::repeat_byte(0x33)),
+                ..Default::default()
+            }),
+            Signature::test_signature(),
+        );
+        let proposal = DbftPrepareRequest {
+            sealing_proposal: EthereumHeader { number: height, ..Default::default() },
+            transactions: DbftPrepareRequestTransactions::Transactions(vec![tx]),
+            parent_seal_hash_v0: None,
+            parent_extra: None,
+        };
+        let request = signed_message(
+            &validators[primary_index],
+            height,
+            primary_index as u8,
+            view,
+            DbftMessageType::PrepareRequest,
+            &proposal,
+        );
+
+        let mut recovery = DbftRecoveryMessage::new();
+        recovery.add_message_with_extension(&request, true).unwrap();
+        assert_eq!(
+            recovery.prepare_request.as_ref().map(|embedded| embedded.block_index),
+            Some(height)
+        );
+
+        let encoded_recovery = alloy_rlp::encode(&recovery);
+        let recovery_outer = recovered_message(
+            height,
+            validators[1].address,
+            1,
+            view,
+            DbftMessageType::RecoveryMessage,
+            encoded_recovery.into(),
+            Bytes::new(),
+        );
+        let data = recovery_outer.consensus_data().unwrap();
+        assert!(data.decoded_payload_with_extension(false).is_err());
+        let DbftDecodedPayload::RecoveryMessage(decoded) =
+            data.decoded_payload_with_extension(true).unwrap()
+        else {
+            panic!("expected recovery message")
+        };
+        let expanded = decoded.expand(&recovery_outer, &accounts).unwrap();
+        assert_eq!(expanded, vec![request]);
     }
 
     #[test]
@@ -1153,8 +1442,7 @@ mod tests {
         let primary_index = 0;
         let proposal = DbftPrepareRequest {
             sealing_proposal: EthereumHeader { number: height, ..Default::default() },
-            transaction_hashes: vec![B256::repeat_byte(0x11)],
-            transactions: Vec::new(),
+            transactions: DbftPrepareRequestTransactions::Hashes(vec![B256::repeat_byte(0x11)]),
             parent_seal_hash_v0: None,
             parent_extra: None,
         };
@@ -1243,8 +1531,7 @@ mod tests {
         let primary_index = 1_u8;
         let proposal = DbftPrepareRequest {
             sealing_proposal: EthereumHeader { number: height, ..Default::default() },
-            transaction_hashes: vec![B256::repeat_byte(0x11)],
-            transactions: Vec::new(),
+            transactions: DbftPrepareRequestTransactions::Hashes(vec![B256::repeat_byte(0x11)]),
             parent_seal_hash_v0: None,
             parent_extra: None,
         };

@@ -24,7 +24,7 @@ use reth_neox_evm::{
     policy_storage_key, NeoXEvmConfig, GOVERNANCE_REWARD_PROXY_ADDRESS,
     KEY_MANAGEMENT_PROXY_ADDRESS, POLICY_BASE_FEE_SLOT, POLICY_PROXY_ADDRESS,
 };
-use reth_neox_network::{BeaconBlobSidecar, DbftPrepareRequest};
+use reth_neox_network::{BeaconBlobSidecar, DbftPrepareRequest, DbftPrepareRequestTransactions};
 use reth_provider::{HeaderProvider, StateProvider, StateProviderFactory};
 use reth_revm::{
     context_interface::Block as _, database::StateProviderDatabase, db::State, Database,
@@ -118,19 +118,18 @@ where
     let difficulty = primary_difficulty(round.height(), primary, round.validators().len());
     let timestamp = attributes.timestamp.max(parent.timestamp);
     let gas_limit = calculate_block_gas_limit(parent.gas_limit, attributes.desired_gas_limit);
+    let (parent_beacon_block_root, slot_number) = next_block_beacon_and_slot(chain_spec, timestamp);
     let next_attributes = NextBlockEnvAttributes {
         timestamp,
         suggested_fee_recipient: GOVERNANCE_REWARD_PROXY_ADDRESS,
         prev_randao: B256::ZERO,
         gas_limit,
-        parent_beacon_block_root: chain_spec
-            .is_cancun_active_at_timestamp(timestamp)
-            .then_some(EMPTY_ROOT_HASH),
+        parent_beacon_block_root,
         withdrawals: chain_spec
             .is_shanghai_active_at_timestamp(timestamp)
             .then(Withdrawals::default),
         extra_data: Default::default(),
-        slot_number: None,
+        slot_number,
     };
 
     let mut state = State::builder()
@@ -286,14 +285,14 @@ where
     }
     .apply(&mut block.header)?;
     let transactions = block.body.transactions;
-    let transaction_hashes =
-        transactions.iter().map(|transaction| *transaction.tx_hash()).collect::<Vec<_>>();
     let include_transactions =
         chain_spec.is_prepare_request_extension_active_at_block(round.height());
-    let transactions_field = if include_transactions {
-        transactions.clone()
+    let request_transactions = if include_transactions {
+        DbftPrepareRequestTransactions::Transactions(transactions.clone())
     } else {
-        Vec::new()
+        let transaction_hashes =
+            transactions.iter().map(|transaction| *transaction.tx_hash()).collect::<Vec<_>>();
+        DbftPrepareRequestTransactions::Hashes(transaction_hashes)
     };
     debug!(
         target: "neox::producer",
@@ -312,8 +311,7 @@ where
     Ok(PrimaryProposal {
         request: DbftPrepareRequest {
             sealing_proposal: block.header,
-            transaction_hashes,
-            transactions: transactions_field,
+            transactions: request_transactions,
             parent_seal_hash_v0,
             parent_extra,
         },
@@ -407,6 +405,19 @@ pub(crate) fn read_next_dkg_or_fallback(
             debug!(target: "neox::dkg", %error, "Using ECDSA fallback for unavailable next DKG state");
             None
         }
+    }
+}
+
+fn next_block_beacon_and_slot(
+    chain_spec: &NeoXChainSpec,
+    timestamp: u64,
+) -> (Option<B256>, Option<u64>) {
+    if chain_spec.is_amsterdam_active_at_timestamp(timestamp) {
+        (Some(B256::ZERO), Some(0))
+    } else if chain_spec.is_cancun_active_at_timestamp(timestamp) {
+        (Some(EMPTY_ROOT_HASH), None)
+    } else {
+        (None, None)
     }
 }
 
@@ -738,5 +749,20 @@ mod tests {
 
         // Threshold blocks hash deterministically, so no reseal witness is needed or attached.
         assert_eq!(parent_reseal_witness(&parent).unwrap(), (None, None));
+    }
+
+    #[test]
+    fn next_block_beacon_and_slot_match_fork_rules() {
+        use reth_chainspec::{EthereumHardfork, ForkCondition};
+
+        let mut spec = NeoXChainSpec::mainnet().unwrap().as_ref().clone();
+        spec.inner.hardforks.insert(EthereumHardfork::Cancun, ForkCondition::Timestamp(100));
+        spec.inner.hardforks.insert(EthereumHardfork::Prague, ForkCondition::Timestamp(200));
+        spec.inner.hardforks.insert(EthereumHardfork::Amsterdam, ForkCondition::Timestamp(300));
+
+        assert_eq!(next_block_beacon_and_slot(&spec, 99), (None, None));
+        assert_eq!(next_block_beacon_and_slot(&spec, 100), (Some(EMPTY_ROOT_HASH), None));
+        assert_eq!(next_block_beacon_and_slot(&spec, 200), (Some(EMPTY_ROOT_HASH), None));
+        assert_eq!(next_block_beacon_and_slot(&spec, 300), (Some(B256::ZERO), Some(0)));
     }
 }

@@ -33,6 +33,10 @@ pub(crate) struct NeoXSyncMetrics {
     pub(crate) dbft_messages_replayed_total: Counter,
     /// Number of dBFT messages currently held for a future height or view.
     pub(crate) dbft_messages_cached: Gauge,
+    /// Consensus block height of the active dBFT round (zero when inactive).
+    pub(crate) dbft_round_height: Gauge,
+    /// Current view number of the active dBFT round (zero when inactive).
+    pub(crate) dbft_round_view: Gauge,
     /// Total canonical commit and reorg notifications processed.
     pub(crate) canonical_updates_total: Counter,
     /// Total canonical reorg notifications processed.

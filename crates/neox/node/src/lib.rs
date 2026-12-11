@@ -90,8 +90,8 @@ pub use producer::{
     DEFAULT_PRIMARY_GAS_LIMIT,
 };
 pub use proposal::{
-    verify_proposal, DbftProposalError, ProposalContents, ProposalTransactionAction,
-    ProposalTransactionSync, VerifiedProposal,
+    validate_cached_blobs_bundle, verify_proposal, CachedBlobEntry, DbftProposalError,
+    ProposalContents, ProposalTransactionAction, ProposalTransactionSync, VerifiedProposal,
 };
 pub use reconstruction::{
     reconstruct_antimev_proposal, static_pool_admission, AntiMevDropReason, AntiMevReconstruction,
@@ -99,7 +99,9 @@ pub use reconstruction::{
     StaticPoolAdmission, StaticPoolHead, StaticPoolRejection, STATIC_POOL_MAX_TX_SIZE,
     STATIC_POOL_MIN_TIP, STATIC_POOL_PRICE_BUMP,
 };
-pub use reth_neox_network::NeoXSidecarStore;
+pub use reth_neox_network::{
+    BeaconBlobSidecar, DbftNodeInfo, DbftProtocol, DbftRole, NeoXSidecarStore,
+};
 pub use signer::{DbftSigner, DbftSignerError, DkgShareEpoch, DkgTransactionRequest};
 pub use sync::{run_beacon_sync, BeaconSyncContext, TdCheckpointWriter, TD_CHECKPOINT_FILE};
 pub use validator::{
@@ -117,7 +119,6 @@ use reth_neox_consensus_engine::NeoXConsensus;
 use reth_neox_evm::NeoXEvmConfig;
 use reth_neox_network::{
     BeaconEventReceiver, BeaconLocalStatus, BeaconProtocol, BeaconVersion, DbftEventReceiver,
-    DbftProtocol,
 };
 use reth_network::{primitives::BasicNetworkPrimitives, NetworkHandle, NetworkManager, PeersInfo};
 use reth_node_api::{FullNodeTypes, NodeTypes, PrimitivesTy, TxTy};
@@ -152,6 +153,7 @@ impl NeoXNode {
     pub fn new(chain_spec: Arc<NeoXChainSpec>) -> Self {
         let genesis = chain_spec.inner.genesis_header.hash();
         let genesis_total_difficulty = chain_spec.inner.genesis_header.difficulty;
+        let prepare_request_extension_block = chain_spec.neox.prepare_request_extension_block;
         let (beacon, events) = BeaconProtocol::new(
             chain_spec,
             BeaconLocalStatus {
@@ -164,7 +166,8 @@ impl NeoXNode {
                 blob_sync: false,
             },
         );
-        let (dbft, dbft_events) = DbftProtocol::new(0);
+        let (dbft, dbft_events) =
+            DbftProtocol::new_with_extension(0, prepare_request_extension_block);
         Self {
             beacon,
             beacon_events: Arc::new(Mutex::new(Some(events))),
@@ -260,7 +263,7 @@ where
     }
 }
 
-/// Builds the standard `eth`/`snap` network and adds Neo X `beacon/1,2` and `dbft/0`.
+/// Builds the standard `eth`/`snap` network and adds Neo X `beacon/2,3` and `dbft/0`.
 #[derive(Debug, Clone)]
 pub struct NeoXNetworkBuilder {
     beacon: BeaconProtocol,
@@ -368,11 +371,11 @@ where
             ctx.build_network_config(ctx.network_config_builder()?.set_head(head_for_fork));
         network_config.status.forkid = folded_fork_id;
         let mut network = NetworkManager::builder(network_config).await?;
+        network.network_mut().add_rlpx_sub_protocol(self.beacon.handler(BeaconVersion::V3));
         network.network_mut().add_rlpx_sub_protocol(self.beacon.handler(BeaconVersion::V2));
-        network.network_mut().add_rlpx_sub_protocol(self.beacon.handler(BeaconVersion::V1));
         network.network_mut().add_rlpx_sub_protocol(self.dbft.handler());
         let handle = ctx.start_network(network, pool);
-        info!(target: "reth::cli", enode=%handle.local_node_record(), block_number = status.head_number, block_hash = %status.head, total_difficulty = %status.total_difficulty, "Neo X P2P networking initialized with beacon/1,2 and dbft/0");
+        info!(target: "reth::cli", enode=%handle.local_node_record(), block_number = status.head_number, block_hash = %status.head, total_difficulty = %status.total_difficulty, "Neo X P2P networking initialized with beacon/2,3 and dbft/0");
         Ok(handle)
     }
 }

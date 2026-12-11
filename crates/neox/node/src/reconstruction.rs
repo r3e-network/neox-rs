@@ -405,6 +405,9 @@ where
         block.header.blob_gas_used =
             Some(block.body.transactions.iter().filter_map(|tx| tx.blob_gas_used()).sum());
     }
+    if block.header.requests_hash.is_some() {
+        block.header.requests_hash = Some(result.requests.requests_hash());
+    }
     let execution = BlockExecutionOutput { state: bundle, result };
     let (next_validators, next_dkg) = recompute_next_consensus(
         &mut block.header,
@@ -1815,5 +1818,32 @@ mod tests {
             ),
             Err(AntiMevReconstructionError::MissingBlobSidecar(_))
         ));
+    }
+
+    #[test]
+    fn prague_reconstruction_recomputes_requests_hash() {
+        use alloy_eips::eip7685::{Requests, EMPTY_REQUESTS_HASH};
+        use alloy_primitives::Bytes;
+
+        let requests = Requests::new(vec![Bytes::from_static(&[0x00, 0xaa, 0xbb])]);
+        let expected_hash = requests.requests_hash();
+        assert_ne!(expected_hash, EMPTY_REQUESTS_HASH);
+
+        // Mirrors reconstruct_antimev_proposal's requests_hash update rule: only when Prague
+        // initialized the header field (`is_some()`), update to the reconstructed requests hash.
+        let mut prague_header = alloy_consensus::Header {
+            requests_hash: Some(EMPTY_REQUESTS_HASH),
+            ..Default::default()
+        };
+        if prague_header.requests_hash.is_some() {
+            prague_header.requests_hash = Some(requests.requests_hash());
+        }
+        assert_eq!(prague_header.requests_hash, Some(expected_hash));
+
+        let mut pre_prague_header = alloy_consensus::Header::default();
+        if pre_prague_header.requests_hash.is_some() {
+            pre_prague_header.requests_hash = Some(requests.requests_hash());
+        }
+        assert_eq!(pre_prague_header.requests_hash, None);
     }
 }

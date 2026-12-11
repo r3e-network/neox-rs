@@ -8,9 +8,9 @@ built on Reth. The `neox` branch is the integration and default branch.
 | Component | Baseline |
 |---|---|
 | Reth | `0e9de4b95dc010d9d54c1ea17884102a9d717669` (`2.8.1`) |
-| Neo X Geth | `b51d712adf36544fce939767c9a08a4060117a59` (`bane-main`, `0.7.0-dev`) |
-| MainNet genesis SHA-256 | `5226a767c0f608cdb3e56a336225890703baad4dfcdcb6518ba965f59fbfc8b1` |
-| T4 TestNet genesis SHA-256 | `538dc0fa25402227591034af314c1f448e4432a16c9aa0bccbeb8e114efa1aa1` |
+| Neo X Geth | `3255f57de8526ce8560c602ed9c00fa7703b99df` (`bane-main`, `0.7.1-dev`) |
+| MainNet genesis SHA-256 | `e3dd035c414b28bf1f29db279d8a40359e63b0b9b4f3ce4d0764a7bb76f9239c` |
+| T4 TestNet genesis SHA-256 | `acf4b6d466c04e1780df1068c21d4375e3086b6f89261d98e4641a3673d4af83` |
 
 The pinned Neo X Geth source and canonical genesis files remain the behavior oracle until an
 independent protocol specification covers every Neo X extension. Update

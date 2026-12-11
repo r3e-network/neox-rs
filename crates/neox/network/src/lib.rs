@@ -19,15 +19,15 @@ mod store;
 
 pub use dbft::{
     DbftCommand, DbftConsensusData, DbftEvent, DbftEventReceiver, DbftMessage, DbftMessageType,
-    DbftProtocol, DbftProtocolHandler, DbftProtocolViolation, DBFT_COMMAND_QUEUE_BYTE_CAPACITY,
-    DBFT_EVENT_QUEUE_BYTE_CAPACITY, DBFT_EVENT_QUEUE_CAPACITY, DBFT_MAX_MESSAGE_SIZE,
-    DBFT_MESSAGE_CACHE_BYTE_CAPACITY, DBFT_MESSAGE_CACHE_CAPACITY, DBFT_PEER_EVENT_BYTE_CAPACITY,
-    DBFT_PEER_EVENT_QUEUE_CAPACITY,
+    DbftNodeInfo, DbftProtocol, DbftProtocolHandler, DbftProtocolViolation, DbftRole,
+    DBFT_COMMAND_QUEUE_BYTE_CAPACITY, DBFT_EVENT_QUEUE_BYTE_CAPACITY, DBFT_EVENT_QUEUE_CAPACITY,
+    DBFT_MAX_MESSAGE_SIZE, DBFT_MESSAGE_CACHE_BYTE_CAPACITY, DBFT_MESSAGE_CACHE_CAPACITY,
+    DBFT_PEER_EVENT_BYTE_CAPACITY, DBFT_PEER_EVENT_QUEUE_CAPACITY,
 };
 pub use dbft_payload::{
     DbftChangeView, DbftChangeViewReason, DbftCommit, DbftCommitSignature, DbftDecodedPayload,
-    DbftPayloadError, DbftPreCommit, DbftPrepareRequest, DbftPrepareResponse, DbftRecoveryMessage,
-    DbftRecoveryRequest,
+    DbftPayloadError, DbftPreCommit, DbftPrepareRequest, DbftPrepareRequestTransactions,
+    DbftPrepareResponse, DbftRecoveryMessage, DbftRecoveryRequest,
 };
 pub use handler::{
     BeaconCommand, BeaconEvent, BeaconEventReceiver, BeaconProtocol, BeaconProtocolHandler,
@@ -35,9 +35,10 @@ pub use handler::{
     BEACON_PEER_EVENT_BYTE_CAPACITY, BEACON_PEER_EVENT_QUEUE_CAPACITY,
 };
 pub use protocol::{
-    block_hash_announcement, encode_frame, transactions_request, transactions_response, BatchBlobs,
-    BeaconBlobSidecar, BeaconLocalStatus, BeaconMessageId, BeaconStatus, BeaconStatusV1,
-    BeaconStatusV2, BeaconVersion, Blobs, GetBatchBlobs, GetBlobs, GetTransactions, NewBlobsRoot,
-    NewBlockPacket, TransactionsPacket, MAX_BLOB_REQUEST_TTL, MAX_MESSAGE_SIZE,
+    block_hash_announcement, cached_blobs_request, cached_blobs_response, encode_frame,
+    transactions_request, transactions_response, BatchBlobs, BeaconBlobSidecar, BeaconLocalStatus,
+    BeaconMessageId, BeaconStatus, BeaconStatusV1, BeaconStatusV2, BeaconVersion, Blobs,
+    CachedBlobs, CachedBlobsBundle, GetBatchBlobs, GetBlobs, GetCachedBlobs, GetTransactions,
+    NewBlobsRoot, NewBlockPacket, TransactionsPacket, MAX_BLOB_REQUEST_TTL, MAX_MESSAGE_SIZE,
 };
 pub use store::{NeoXSidecarStore, SidecarStoreError};

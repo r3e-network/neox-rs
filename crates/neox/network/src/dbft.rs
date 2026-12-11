@@ -610,9 +610,35 @@ pub enum DbftProtocolViolation {
     },
 }
 
+/// Current validator role in the active Neo X dBFT round.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum DbftRole {
+    /// Active primary proposing for the current view.
+    Primary,
+    /// Active backup validator verifying and voting on proposals.
+    Backup,
+    /// Synchronized observer without a validator key in the active Governance set.
+    WatchOnly,
+}
+
+/// Live dBFT consensus status snapshot matching Neo X Geth's `dbft` `NodeInfo`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DbftNodeInfo {
+    /// Consensus block height the active round is deciding.
+    pub height: u64,
+    /// Current dBFT view number.
+    pub view: u8,
+    /// Local validator index, or `-1` when operating as `WatchOnly`.
+    pub index: i32,
+    /// Local consensus role for `(height, view)`.
+    pub role: DbftRole,
+}
+
 #[derive(Debug)]
 struct DbftProtocolInner {
     admission: RwLock<DbftAdmission>,
+    status: RwLock<Option<DbftNodeInfo>>,
+    prepare_request_extension_block: u64,
     events: mpsc::Sender<QueuedDbftEvent>,
     data_slots: Arc<Semaphore>,
     event_bytes: Arc<Semaphore>,
@@ -641,8 +667,18 @@ pub struct DbftProtocol {
 }
 
 impl DbftProtocol {
-    /// Creates a dBFT protocol service at the current canonical height.
+    /// Creates a dBFT protocol service at the current canonical height without the
+    /// `PrepareRequestExtension` fork scheduled.
     pub fn new(height: u64) -> (Self, DbftEventReceiver) {
+        Self::new_with_extension(height, reth_neox_chainspec::NEOX_FORK_NEVER)
+    }
+
+    /// Creates a dBFT protocol service at the current canonical height with the configured
+    /// `PrepareRequestExtension` activation block height.
+    pub fn new_with_extension(
+        height: u64,
+        prepare_request_extension_block: u64,
+    ) -> (Self, DbftEventReceiver) {
         let (events, receiver) =
             mpsc::channel(DBFT_EVENT_QUEUE_CAPACITY + DBFT_CONTROL_EVENT_QUEUE_CAPACITY);
         let data_slots = Arc::new(Semaphore::new(DBFT_EVENT_QUEUE_CAPACITY));
@@ -650,6 +686,8 @@ impl DbftProtocol {
         let protocol = Self {
             inner: Arc::new(DbftProtocolInner {
                 admission: RwLock::new(DbftAdmission { height, validators: None }),
+                status: RwLock::new(None),
+                prepare_request_extension_block,
                 events,
                 data_slots: Arc::clone(&data_slots),
                 event_bytes: Arc::clone(&event_bytes),
@@ -697,7 +735,18 @@ impl DbftProtocol {
     pub fn deactivate(&self) {
         let mut admission = self.inner.admission.write().expect("dBFT admission lock poisoned");
         admission.validators = None;
+        *self.inner.status.write().expect("dBFT status lock poisoned") = None;
         self.inner.cache.lock().expect("dBFT cache lock poisoned").clear();
+    }
+
+    /// Updates the live dBFT consensus status snapshot exposed by node observability.
+    pub fn update_status(&self, status: Option<DbftNodeInfo>) {
+        *self.inner.status.write().expect("dBFT status lock poisoned") = status;
+    }
+
+    /// Returns the live dBFT consensus status snapshot, or `None` when inactive or paused.
+    pub fn status(&self) -> Option<DbftNodeInfo> {
+        *self.inner.status.read().expect("dBFT status lock poisoned")
     }
 
     /// Returns whether a current validator set is available for message admission.
@@ -728,7 +777,7 @@ impl DbftProtocol {
             .consensus_data()
             .map_err(|error| DbftProtocolViolation::InvalidRlp(error.to_string()))?;
         self.validate_validator_index(&message, &data)?;
-        Self::validate_payload(&data)?;
+        self.validate_payload(&data)?;
         let start = message.valid_block_start;
         let end = message.valid_block_end;
         let inserted = match self.cache_message(hash, Arc::new(message), &data)? {
@@ -805,15 +854,19 @@ impl DbftProtocol {
         Ok(())
     }
 
-    /// Fully decodes the typed payload to reject malformed bodies.
+    /// Fully decodes the typed payload to reject malformed bodies, enforcing the fork-selected
+    /// `PrepareRequest` wire format.
     ///
     /// A `RecoveryMessage` body runs a BLS12-381 subgroup check on every embedded decryption share,
     /// so this is the expensive step. It runs only after [`Self::validate_sender`] authorizes the
     /// message against the active validator set, so an unauthenticated peer cannot force the work
     /// (a `dbft/0` peer without a validator key is rejected first by the cheap sender check). This
     /// mirrors Neo X Geth, which only decodes recovery payloads from accountable validators.
-    fn validate_payload(data: &DbftConsensusData) -> Result<(), DbftProtocolViolation> {
-        data.decoded_payload()
+    fn validate_payload(&self, data: &DbftConsensusData) -> Result<(), DbftProtocolViolation> {
+        let extended = self.inner.prepare_request_extension_block !=
+            reth_neox_chainspec::NEOX_FORK_NEVER &&
+            data.block_index >= self.inner.prepare_request_extension_block;
+        data.decoded_payload_with_extension(extended)
             .map(|_| ())
             .map_err(|error| DbftProtocolViolation::InvalidRlp(error.to_string()))
     }
@@ -934,7 +987,7 @@ impl DbftProtocol {
             .map_err(|error| DbftProtocolViolation::InvalidRlp(error.to_string()))
             .and_then(|data| {
                 self.validate_validator_index(&message, &data)?;
-                Self::validate_payload(&data)?;
+                self.validate_payload(&data)?;
                 Ok(data)
             }) {
             Ok(data) => data,
@@ -1485,7 +1538,7 @@ mod tests {
         ));
         // The payload really is undecodable, confirming validate_message skipped the expensive
         // step.
-        assert!(DbftProtocol::validate_payload(&message.consensus_data().unwrap()).is_err());
+        assert!(protocol.validate_payload(&message.consensus_data().unwrap()).is_err());
     }
 
     #[test]
@@ -2071,5 +2124,116 @@ mod tests {
         assert!(matches!(events.try_recv().unwrap(), DbftEvent::Established { .. }));
         assert!(matches!(events.try_recv().unwrap(), DbftEvent::Violation { .. }));
         assert!(matches!(events.try_recv().unwrap(), DbftEvent::Disconnected { .. }));
+    }
+
+    #[test]
+    fn protocol_enforces_prepare_request_extension_fork_boundary() {
+        use alloy_consensus::{Header, TxEip1559};
+        use alloy_primitives::{Signature, TxKind};
+        use reth_ethereum_primitives::{Transaction, TransactionSigned};
+
+        let validators = test_validators(4);
+        let accounts = validators.iter().map(|validator| validator.address).collect::<Vec<_>>();
+        let (protocol, mut events) = DbftProtocol::new_with_extension(98, 100);
+        protocol.activate(98, accounts.clone()).unwrap();
+        let peer_id = PeerId::random();
+
+        let tx = TransactionSigned::new_unhashed(
+            Transaction::Eip1559(TxEip1559 {
+                nonce: 1,
+                gas_limit: 21_000,
+                to: TxKind::Call(Address::repeat_byte(0x11)),
+                ..Default::default()
+            }),
+            Signature::test_signature(),
+        );
+        let v1_at_99 = Bytes::from(alloy_rlp::encode(crate::DbftPrepareRequest {
+            sealing_proposal: Header { number: 99, ..Default::default() },
+            transactions: crate::DbftPrepareRequestTransactions::Transactions(vec![tx.clone()]),
+            parent_seal_hash_v0: None,
+            parent_extra: None,
+        }));
+        let v0_at_99 = Bytes::from(alloy_rlp::encode(crate::DbftPrepareRequest {
+            sealing_proposal: Header { number: 99, ..Default::default() },
+            transactions: crate::DbftPrepareRequestTransactions::Hashes(vec![*tx.tx_hash()]),
+            parent_seal_hash_v0: None,
+            parent_extra: None,
+        }));
+
+        // Before fork (block 99): V1 is dropped, V0 is accepted.
+        let rejected_v1 = signed_consensus_message(
+            &validators[0],
+            99,
+            0,
+            0,
+            DbftMessageType::PrepareRequest,
+            v1_at_99,
+        );
+        protocol.handle_inbound_message(peer_id, rejected_v1).unwrap();
+        assert!(events.try_recv().is_err());
+
+        let accepted_v0 = signed_consensus_message(
+            &validators[0],
+            99,
+            0,
+            0,
+            DbftMessageType::PrepareRequest,
+            v0_at_99,
+        );
+        protocol.handle_inbound_message(peer_id, accepted_v0).unwrap();
+        assert!(matches!(events.try_recv().unwrap(), DbftEvent::Message { .. }));
+
+        // At fork (block 100): non-empty V0 is dropped, V1 is accepted.
+        protocol.activate(99, accounts).unwrap();
+        let v0_at_100 = Bytes::from(alloy_rlp::encode(crate::DbftPrepareRequest {
+            sealing_proposal: Header { number: 100, ..Default::default() },
+            transactions: crate::DbftPrepareRequestTransactions::Hashes(vec![*tx.tx_hash()]),
+            parent_seal_hash_v0: None,
+            parent_extra: None,
+        }));
+        let v1_at_100 = Bytes::from(alloy_rlp::encode(crate::DbftPrepareRequest {
+            sealing_proposal: Header { number: 100, ..Default::default() },
+            transactions: crate::DbftPrepareRequestTransactions::Transactions(vec![tx]),
+            parent_seal_hash_v0: None,
+            parent_extra: None,
+        }));
+
+        let rejected_v0 = signed_consensus_message(
+            &validators[0],
+            100,
+            0,
+            0,
+            DbftMessageType::PrepareRequest,
+            v0_at_100,
+        );
+        protocol.handle_inbound_message(peer_id, rejected_v0).unwrap();
+        assert!(events.try_recv().is_err());
+
+        let accepted_v1 = signed_consensus_message(
+            &validators[0],
+            100,
+            0,
+            0,
+            DbftMessageType::PrepareRequest,
+            v1_at_100,
+        );
+        protocol.handle_inbound_message(peer_id, accepted_v1).unwrap();
+        assert!(matches!(events.try_recv().unwrap(), DbftEvent::Message { .. }));
+    }
+
+    #[test]
+    fn status_snapshot_updates_and_clears_on_deactivate() {
+        let (protocol, _events) = DbftProtocol::new(10);
+        assert_eq!(protocol.status(), None);
+        let validator = k256::ecdsa::SigningKey::from_slice(&[1u8; 32]).unwrap();
+        let account = Address::from_public_key(validator.verifying_key());
+        protocol.activate(10, vec![account]).unwrap();
+
+        let info = DbftNodeInfo { height: 11, view: 1, index: 0, role: DbftRole::Primary };
+        protocol.update_status(Some(info));
+        assert_eq!(protocol.status(), Some(info));
+
+        protocol.deactivate();
+        assert_eq!(protocol.status(), None);
     }
 }

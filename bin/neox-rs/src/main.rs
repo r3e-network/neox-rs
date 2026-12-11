@@ -6,17 +6,21 @@ mod dkg_runtime;
 static ALLOC: reth_cli_util::allocator::Allocator = reth_cli_util::allocator::new_allocator();
 
 use alloy_consensus::{BlockHeader, Transaction};
-use alloy_eips::{BlockNumHash, Typed2718};
+use alloy_eips::{
+    eip2718::Decodable2718,
+    eip4844::{Blob, Bytes48},
+    BlockId, BlockNumHash, Typed2718,
+};
 use alloy_primitives::{eip191_hash_message, Address, Bytes, Signature, B256, U256, U64};
 use clap::Parser;
 use jsonrpsee::{core::RpcResult, types::ErrorObjectOwned, RpcModule};
 use reth_chain_state::{CanonStateNotification, CanonStateNotifications, CanonStateSubscriptions};
 use reth_cli::chainspec::{parse_genesis, ChainSpecParser};
 use reth_ethereum_cli::interface::Cli;
-use reth_ethereum_primitives::EthPrimitives;
+use reth_ethereum_primitives::{EthPrimitives, PooledTransactionVariant};
 use reth_neox_antimev::{
-    is_envelope, verify_aggregated_dkg_share_with_parameters, DkgKeyStore, DkgMessagePrivateKey,
-    DkgParameters,
+    encrypted_hash, is_envelope, verify_aggregated_dkg_share_with_parameters, DkgKeyStore,
+    DkgMessagePrivateKey, DkgParameters,
 };
 use reth_neox_chainspec::{NeoXChainSpec, NEOX_MAINNET_CHAIN_ID, NEOX_TESTNET_CHAIN_ID};
 use reth_neox_evm::{
@@ -25,11 +29,14 @@ use reth_neox_evm::{
 };
 use reth_neox_node::{
     cli_components, read_dkg_canonical_round_with_parameters, read_dkg_state_with_parameters,
-    read_governance_validator_set, run_beacon_sync, BeaconSyncContext, DbftSigner,
-    DkgCanonicalRound, DkgProofArtifact, DkgProver, DkgProverArtifacts, DkgShareEpoch,
-    DkgStateError, NeoXNode, NeoXSidecarStore, TdCheckpointWriter, TD_CHECKPOINT_FILE,
+    read_governance_validator_set, run_beacon_sync, BeaconBlobSidecar, BeaconSyncContext,
+    DbftNodeInfo, DbftProtocol, DbftSigner, DkgCanonicalRound, DkgProofArtifact, DkgProver,
+    DkgProverArtifacts, DkgShareEpoch, DkgStateError, NeoXNode, NeoXSidecarStore,
+    TdCheckpointWriter, TD_CHECKPOINT_FILE,
 };
-use reth_provider::{BlockReaderIdExt, StateProvider, StateProviderFactory};
+use reth_provider::{
+    BlockReader, BlockReaderIdExt, StateProvider, StateProviderFactory, TransactionsProvider,
+};
 use reth_rpc_eth_api::helpers::{EthFees, EthTransactions};
 use reth_rpc_server_types::RethRpcModule;
 use reth_transaction_pool::{
@@ -930,6 +937,155 @@ fn policy_gas_price(standard_price: U256, base_fee: u64, minimum_tip: U256) -> U
     }
 }
 
+fn policy_priority_fee(suggested_tip: U256, minimum_tip: U256) -> U256 {
+    if minimum_tip.is_zero() {
+        suggested_tip
+    } else {
+        minimum_tip
+    }
+}
+
+/// Returns the committed inner transaction hash when `raw` decodes as an Anti-MEV Envelope.
+///
+/// Mirrors `SubmitTransaction` in Neo X Geth (`internal/ethapi/api.go`), where submitting an
+/// Envelope transaction returns its inner encrypted hash rather than the outer Envelope hash.
+fn envelope_submission_hash(raw: &[u8]) -> Option<B256> {
+    let mut slice = raw;
+    let tx = PooledTransactionVariant::decode_2718(&mut slice).ok()?;
+    if !slice.is_empty() {
+        return None;
+    }
+    is_envelope(tx.ty(), tx.to(), tx.input()).then(|| encrypted_hash(tx.input()))
+}
+
+struct NeoXRpcContext<Eth, Provider, Pool> {
+    eth_api: Eth,
+    provider: Provider,
+    pool: Pool,
+    amev_cache: Option<Arc<AntiMevCache>>,
+    chain_spec: Arc<NeoXChainSpec>,
+    dbft: DbftProtocol,
+    sidecars: NeoXSidecarStore,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RpcBlobSidecarEntry {
+    block_hash: B256,
+    block_number: U64,
+    tx_hash: B256,
+    blob_sidecar: RpcBlobSidecarPayload,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+struct RpcBlobSidecarPayload {
+    blobs: RpcBlobData,
+    commitments: Vec<Bytes48>,
+    proofs: Vec<Bytes48>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(untagged)]
+enum RpcBlobData {
+    Full(Vec<Blob>),
+    Truncated(Vec<B256>),
+}
+
+fn build_rpc_blob_sidecar(
+    block_hash: B256,
+    block_number: u64,
+    tx_hash: B256,
+    sidecar: BeaconBlobSidecar,
+    full_blob: bool,
+) -> RpcBlobSidecarEntry {
+    let (raw_blobs, commitments, proofs) = match sidecar {
+        BeaconBlobSidecar::Eip4844(s) => (s.blobs, s.commitments, s.proofs),
+        BeaconBlobSidecar::Eip7594(s) => (s.blobs, s.commitments, s.cell_proofs),
+    };
+    let blobs = if full_blob {
+        RpcBlobData::Full(raw_blobs)
+    } else {
+        RpcBlobData::Truncated(
+            raw_blobs.iter().map(|blob| B256::from_slice(&blob.as_slice()[..32])).collect(),
+        )
+    };
+    RpcBlobSidecarEntry {
+        block_hash,
+        block_number: U64::from(block_number),
+        tx_hash,
+        blob_sidecar: RpcBlobSidecarPayload { blobs, commitments, proofs },
+    }
+}
+
+async fn load_block_blob_sidecars<Provider>(
+    provider: &Provider,
+    sidecar_store: &NeoXSidecarStore,
+    block_id: BlockId,
+    full_blob: bool,
+) -> Option<Vec<RpcBlobSidecarEntry>>
+where
+    Provider: BlockReaderIdExt<Block = reth_ethereum_primitives::Block>,
+{
+    let block = provider.block_by_id(block_id).ok().flatten()?;
+    let block_hash = block.header.hash_slow();
+    let block_number = block.header.number;
+    let blob_tx_hashes: Vec<B256> = block
+        .body
+        .transactions
+        .iter()
+        .filter(|tx| tx.is_eip4844())
+        .map(|tx| *tx.tx_hash())
+        .collect();
+    if blob_tx_hashes.is_empty() {
+        return None;
+    }
+    let store = sidecar_store.clone();
+    let sidecars =
+        tokio::task::spawn_blocking(move || store.get(block_hash)).await.ok()?.ok()??;
+    if sidecars.len() != blob_tx_hashes.len() {
+        return None;
+    }
+    Some(
+        blob_tx_hashes
+            .into_iter()
+            .zip(sidecars)
+            .map(|(tx_hash, sidecar)| {
+                build_rpc_blob_sidecar(block_hash, block_number, tx_hash, sidecar, full_blob)
+            })
+            .collect(),
+    )
+}
+
+async fn load_tx_blob_sidecar<Provider>(
+    provider: &Provider,
+    sidecar_store: &NeoXSidecarStore,
+    tx_hash: B256,
+    full_blob: bool,
+) -> Option<RpcBlobSidecarEntry>
+where
+    Provider: BlockReader<Block = reth_ethereum_primitives::Block>
+        + TransactionsProvider<Transaction: Typed2718>,
+{
+    let (tx, meta) = provider.transaction_by_hash_with_meta(tx_hash).ok().flatten()?;
+    if !tx.is_eip4844() {
+        return None;
+    }
+    let block = provider.block_by_hash(meta.block_hash).ok().flatten()?;
+    let block_number = block.header.number;
+    let blob_index = block
+        .body
+        .transactions
+        .iter()
+        .filter(|candidate| candidate.is_eip4844())
+        .position(|candidate| *candidate.tx_hash() == tx_hash)?;
+    let block_hash = meta.block_hash;
+    let store = sidecar_store.clone();
+    let sidecars =
+        tokio::task::spawn_blocking(move || store.get(block_hash)).await.ok()?.ok()??;
+    let sidecar = sidecars.into_iter().nth(blob_index)?;
+    Some(build_rpc_blob_sidecar(block_hash, block_number, tx_hash, sidecar, full_blob))
+}
+
 const AMEV_CACHE_MAX_ENTRIES: usize = 5_120;
 const AMEV_CACHE_LIFETIME: Duration = Duration::from_secs(3 * 60 * 60);
 
@@ -1167,6 +1323,8 @@ fn main() {
             let neox_node = NeoXNode::new(Arc::clone(&chain_spec)).with_sidecar_store();
             let beacon = neox_node.beacon_protocol().clone();
             let dbft = neox_node.dbft_protocol().clone();
+            let rpc_dbft = dbft.clone();
+            let rpc_sidecars = sidecar_store.clone();
             let events = neox_node
                 .take_beacon_events()
                 .expect("Neo X beacon receiver must be taken exactly once");
@@ -1177,25 +1335,31 @@ fn main() {
                 .node(neox_node)
                 .extend_rpc_modules(move |ctx| {
                     let amev_cache = enable_amev_cache.then(|| Arc::new(AntiMevCache::default()));
-                    let mut module = RpcModule::new((
-                        ctx.registry.eth_api().clone(),
-                        ctx.provider().clone(),
-                        ctx.pool().clone(),
+                    let mut module = RpcModule::new(NeoXRpcContext {
+                        eth_api: ctx.registry.eth_api().clone(),
+                        provider: ctx.provider().clone(),
+                        pool: ctx.pool().clone(),
                         amev_cache,
-                        Arc::clone(&rpc_chain_spec),
-                    ));
+                        chain_spec: Arc::clone(&rpc_chain_spec),
+                        dbft: rpc_dbft.clone(),
+                        sidecars: rpc_sidecars.clone(),
+                    });
+                    module.register_method::<RpcResult<Option<DbftNodeInfo>>, _>(
+                        "neox_dbftStatus",
+                        |_, rpc, _| Ok(rpc.dbft.status()),
+                    )?;
                     module.register_async_method::<RpcResult<U256>, _, _>(
                         "eth_gasPrice",
                         |_, rpc, _| async move {
-                            let (eth_api, provider, _, _, _) = rpc.as_ref();
                             let minimum_tip =
-                                latest_policy_slot(provider, POLICY_MIN_GAS_TIP_CAP_SLOT)?;
+                                latest_policy_slot(&rpc.provider, POLICY_MIN_GAS_TIP_CAP_SLOT)?;
                             if minimum_tip.is_zero() {
-                                return EthFees::gas_price(eth_api)
+                                return EthFees::gas_price(&rpc.eth_api)
                                     .await
                                     .map_err(policy_rpc_error)
                             }
-                            let base_fee = provider
+                            let base_fee = rpc
+                                .provider
                                 .latest_header()
                                 .map_err(policy_rpc_error)?
                                 .and_then(|header| header.base_fee_per_gas())
@@ -1204,30 +1368,74 @@ fn main() {
                         },
                     )?;
                     module.register_async_method::<RpcResult<U256>, _, _>(
+                        "eth_maxPriorityFeePerGas",
+                        |_, rpc, _| async move {
+                            let minimum_tip =
+                                latest_policy_slot(&rpc.provider, POLICY_MIN_GAS_TIP_CAP_SLOT)?;
+                            if !minimum_tip.is_zero() {
+                                return Ok(policy_priority_fee(U256::ZERO, minimum_tip))
+                            }
+                            let suggested = EthFees::suggested_priority_fee(&rpc.eth_api)
+                                .await
+                                .map_err(policy_rpc_error)?;
+                            Ok(policy_priority_fee(suggested, minimum_tip))
+                        },
+                    )?;
+                    module.register_async_method::<RpcResult<U256>, _, _>(
                         "eth_envelopeFee",
                         |_, rpc, _| async move {
-                            let (_, provider, _, _, chain_spec) = rpc.as_ref();
-                            latest_envelope_fee(provider, chain_spec)
+                            latest_envelope_fee(&rpc.provider, &rpc.chain_spec)
                         },
                     )?;
                     module.register_async_method::<RpcResult<U256>, _, _>(
                         "eth_maxEnvelopeGas",
                         |_, rpc, _| async move {
                             latest_policy_slot(
-                                &rpc.as_ref().1,
+                                &rpc.provider,
                                 POLICY_MAX_ENVELOPE_GAS_LIMIT_SLOT,
                             )
-                        },                    )?;
+                        },
+                    )?;
+                    module.register_async_method::<RpcResult<Option<Vec<RpcBlobSidecarEntry>>>, _, _>(
+                        "eth_getBlobSidecars",
+                        |params, rpc, _| async move {
+                            let mut seq = params.sequence();
+                            let block_id: BlockId = seq.next()?;
+                            let full_blob = seq.optional_next::<bool>()?.unwrap_or(true);
+                            Ok(load_block_blob_sidecars(
+                                &rpc.provider,
+                                &rpc.sidecars,
+                                block_id,
+                                full_blob,
+                            )
+                            .await)
+                        },
+                    )?;
+                    module.register_async_method::<RpcResult<Option<RpcBlobSidecarEntry>>, _, _>(
+                        "eth_getBlobSidecarByTxHash",
+                        |params, rpc, _| async move {
+                            let mut seq = params.sequence();
+                            let tx_hash: B256 = seq.next()?;
+                            let full_blob = seq.optional_next::<bool>()?.unwrap_or(true);
+                            Ok(load_tx_blob_sidecar(
+                                &rpc.provider,
+                                &rpc.sidecars,
+                                tx_hash,
+                                full_blob,
+                            )
+                            .await)
+                        },
+                    )?;
                     module.register_async_method::<RpcResult<Option<Bytes>>, _, _>(
                         "eth_getCachedTransaction",
                         |params, rpc, _| async move {
                             let (nonce, signature): (U64, Bytes) = params.parse()?;
                             let nonce = nonce.to::<u64>();
                             let sender = recover_cache_request_sender(nonce, &signature)?;
-                            let (_, provider, _, cache, _) = rpc.as_ref();
-                            let Some(cache) = cache else { return Ok(None) };
+                            let Some(cache) = rpc.amev_cache.as_ref() else { return Ok(None) };
 
-                            let state_nonce = provider
+                            let state_nonce = rpc
+                                .provider
                                 .latest()
                                 .map_err(policy_rpc_error)?
                                 .basic_account(&sender)
@@ -1241,33 +1449,37 @@ fn main() {
                             Ok(cache.get(sender, nonce))
                         },
                     )?;
-                    if enable_amev_cache {
-                        module.register_async_method::<RpcResult<B256>, _, _>(
-                            "eth_sendRawTransaction",
-                            |params, rpc, _| async move {
-                                let raw: Bytes = params.one()?;
-                                let (eth_api, _, pool, cache, _) = rpc.as_ref();
-                                let cache = cache.as_ref().expect("enabled cache is installed");
-                                match validate_cache_submission(pool, cache, raw).await? {
+                    module.register_async_method::<RpcResult<B256>, _, _>(
+                        "eth_sendRawTransaction",
+                        |params, rpc, _| async move {
+                            let raw: Bytes = params.one()?;
+                            let raw = if let Some(cache) = rpc.amev_cache.as_ref() {
+                                match validate_cache_submission(&rpc.pool, cache, raw).await? {
                                     CacheSubmission::Cached(hash) => {
                                         info!(target: "neox_rs::rpc", %hash, "Cached Anti-MEV secret transaction");
-                                        Err(rpc_error("transaction cached"))
+                                        return Err(rpc_error("transaction cached"))
                                     }
-                                    CacheSubmission::Forward(raw) => {
-                                        EthTransactions::send_raw_transaction(eth_api, raw)
-                                            .await
-                                            .map_err(rpc_error)
-                                    }
+                                    CacheSubmission::Forward(raw) => raw,
                                 }
-                            },
-                        )?;
+                            } else {
+                                raw
+                            };
+                            let declared_hash = envelope_submission_hash(&raw);
+                            let submitted_hash =
+                                EthTransactions::send_raw_transaction(&rpc.eth_api, raw)
+                                    .await
+                                    .map_err(rpc_error)?;
+                            Ok(declared_hash.unwrap_or(submitted_hash))
+                        },
+                    )?;
+                    if enable_amev_cache {
                         info!(target: "neox_rs::rpc", "Enabled Neo X Anti-MEV transaction cache");
                     }
                     ctx.modules.add_or_replace_if_module_configured(
                         RethRpcModule::Eth,
                         module,
                     )?;
-                    info!(target: "neox_rs::rpc", "Installed Neo X Policy RPC methods");
+                    info!(target: "neox_rs::rpc", "Installed Neo X Policy, dBFT, and Blob Sidecar RPC methods");
                     Ok(())
                 })
                 .launch()
@@ -1887,5 +2099,189 @@ mod tests {
         assert_eq!(recover_cache_request_sender(42, &raw).unwrap(), expected);
         raw[64] += 27;
         assert_eq!(recover_cache_request_sender(42, &raw).unwrap(), expected);
+    }
+
+    #[test]
+    fn dbft_node_info_serializes_matching_geth_schema() {
+        use reth_neox_node::DbftRole;
+
+        let primary = DbftNodeInfo { height: 100, view: 2, index: 1, role: DbftRole::Primary };
+        assert_eq!(
+            serde_json::to_value(primary).unwrap(),
+            serde_json::json!({
+                "height": 100,
+                "view": 2,
+                "index": 1,
+                "role": "Primary",
+            })
+        );
+
+        let watch_only =
+            DbftNodeInfo { height: 100, view: 0, index: -1, role: DbftRole::WatchOnly };
+        assert_eq!(
+            serde_json::to_value(watch_only).unwrap(),
+            serde_json::json!({
+                "height": 100,
+                "view": 0,
+                "index": -1,
+                "role": "WatchOnly",
+            })
+        );
+    }
+
+    #[test]
+    fn policy_priority_fee_overrides_suggested_tip_only_when_nonzero() {
+        assert_eq!(policy_priority_fee(U256::from(7), U256::from(30)), U256::from(30));
+        assert_eq!(policy_priority_fee(U256::from(7), U256::ZERO), U256::from(7));
+    }
+
+    #[test]
+    fn envelope_submission_hash_extracts_inner_hash_only_for_envelopes() {
+        use alloy_consensus::{TxEip4844, TxLegacy};
+        use alloy_eips::eip2718::Encodable2718;
+        use alloy_primitives::TxKind;
+        use reth_ethereum_primitives::Transaction;
+        use reth_neox_antimev::{
+            ENCRYPTED_DATA_PREFIX, ENVELOPE_TARGET, MIN_ENCRYPTED_GAS_LIMIT, MIN_ENVELOPE_DATA_LEN,
+        };
+
+        let declared = B256::repeat_byte(0x77);
+        let mut envelope_data = vec![0xaa; MIN_ENVELOPE_DATA_LEN];
+        envelope_data[..4].copy_from_slice(&ENCRYPTED_DATA_PREFIX);
+        envelope_data[4..8].copy_from_slice(&1_u32.to_be_bytes());
+        envelope_data[8..12].copy_from_slice(&MIN_ENCRYPTED_GAS_LIMIT.to_be_bytes());
+        envelope_data[12..44].copy_from_slice(declared.as_slice());
+
+        let env_tx = PooledTransactionVariant::Legacy(alloy_consensus::Signed::new_unhashed(
+            TxLegacy {
+                gas_limit: 50_000,
+                gas_price: 1_000_000_000,
+                to: TxKind::Call(ENVELOPE_TARGET),
+                input: envelope_data.clone().into(),
+                ..Default::default()
+            },
+            Signature::test_signature(),
+        ));
+        let mut raw_env = Vec::new();
+        env_tx.encode_2718(&mut raw_env);
+        assert_eq!(envelope_submission_hash(&raw_env), Some(declared));
+
+        // Plain transaction to another address returns None.
+        let plain_tx = PooledTransactionVariant::Legacy(alloy_consensus::Signed::new_unhashed(
+            TxLegacy {
+                gas_limit: 50_000,
+                gas_price: 1_000_000_000,
+                to: TxKind::Call(Address::ZERO),
+                input: envelope_data.clone().into(),
+                ..Default::default()
+            },
+            Signature::test_signature(),
+        ));
+        let mut raw_plain = Vec::new();
+        plain_tx.encode_2718(&mut raw_plain);
+        assert_eq!(envelope_submission_hash(&raw_plain), None);
+
+        // EIP-4844 to ENVELOPE_TARGET is excluded from is_envelope.
+        let blob_tx = PooledTransactionVariant::Eip4844(alloy_consensus::Signed::new_unhashed(
+            alloy_consensus::TxEip4844WithSidecar::from_tx_and_sidecar(
+                TxEip4844 {
+                    to: ENVELOPE_TARGET,
+                    input: envelope_data.into(),
+                    ..Default::default()
+                },
+                alloy_eips::eip7594::BlobTransactionSidecarVariant::Eip4844(Default::default()),
+            ),
+            Signature::test_signature(),
+        ));
+        let mut raw_blob = Vec::new();
+        blob_tx.encode_2718(&mut raw_blob);
+        assert_eq!(envelope_submission_hash(&raw_blob), None);
+
+        // Corrupted bytes return None cleanly.
+        assert_eq!(envelope_submission_hash(&[0xff, 0x01]), None);
+        let _ = Transaction::Legacy(TxLegacy::default());
+    }
+
+    #[tokio::test]
+    async fn rpc_blob_sidecar_formatting_and_store_lookup_match_geth() {
+        use alloy_consensus::TxEip4844;
+        use alloy_eips::{eip4844::BlobTransactionSidecar, eip7594::BlobTransactionSidecarEip7594};
+        use reth_ethereum_primitives::{Block, BlockBody, Transaction, TransactionSigned};
+        use reth_provider::test_utils::MockEthProvider;
+
+        let mut blob_bytes = [0u8; 131_072];
+        blob_bytes[..32].copy_from_slice(B256::repeat_byte(0x42).as_slice());
+        let blob = Blob::from(blob_bytes);
+        let commitment = Bytes48::repeat_byte(0x11);
+        let proof = Bytes48::repeat_byte(0x22);
+
+        let sidecar_4844 = BeaconBlobSidecar::Eip4844(BlobTransactionSidecar {
+            blobs: vec![blob],
+            commitments: vec![commitment],
+            proofs: vec![proof],
+        });
+        let block_hash = B256::repeat_byte(0xaa);
+        let tx_hash = B256::repeat_byte(0xbb);
+
+        let full = build_rpc_blob_sidecar(block_hash, 12, tx_hash, sidecar_4844.clone(), true);
+        let full_json = serde_json::to_value(&full).unwrap();
+        assert_eq!(full_json["blockHash"], serde_json::json!(block_hash));
+        assert_eq!(full_json["blockNumber"], serde_json::json!("0xc"));
+        assert_eq!(full_json["txHash"], serde_json::json!(tx_hash));
+        assert!(full_json["blobSidecar"]["blobs"][0].as_str().unwrap().len() > 260_000);
+
+        let truncated =
+            build_rpc_blob_sidecar(block_hash, 12, tx_hash, sidecar_4844.clone(), false);
+        let truncated_json = serde_json::to_value(&truncated).unwrap();
+        assert_eq!(
+            truncated_json["blobSidecar"]["blobs"],
+            serde_json::json!([B256::repeat_byte(0x42)])
+        );
+
+        let sidecar_7594 = BeaconBlobSidecar::Eip7594(BlobTransactionSidecarEip7594::new(
+            vec![blob],
+            vec![commitment],
+            vec![proof; 128],
+        ));
+        let v1_entry = build_rpc_blob_sidecar(block_hash, 12, tx_hash, sidecar_7594.clone(), false);
+        let v1_json = serde_json::to_value(&v1_entry).unwrap();
+        assert_eq!(v1_json["blobSidecar"]["proofs"].as_array().unwrap().len(), 128);
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = NeoXSidecarStore::open(dir.path()).unwrap();
+        let blob_tx = TransactionSigned::new_unhashed(
+            Transaction::Eip4844(TxEip4844::default()),
+            Signature::test_signature(),
+        );
+        let actual_tx_hash = *blob_tx.tx_hash();
+        let block = Block {
+            header: alloy_consensus::Header { number: 1, ..Default::default() },
+            body: BlockBody { transactions: vec![blob_tx], ..Default::default() },
+        };
+        let actual_block_hash = block.header.hash_slow();
+        store.insert(actual_block_hash, vec![sidecar_7594]).unwrap();
+
+        let provider = MockEthProvider::<EthPrimitives>::new();
+        provider.add_block(actual_block_hash, block);
+
+        let loaded = load_block_blob_sidecars(
+            &provider,
+            &store,
+            BlockId::Hash(actual_block_hash.into()),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].tx_hash, actual_tx_hash);
+        assert_eq!(loaded[0].block_hash, actual_block_hash);
+
+        let by_tx = load_tx_blob_sidecar(&provider, &store, actual_tx_hash, false).await.unwrap();
+        assert_eq!(by_tx.tx_hash, actual_tx_hash);
+        assert_eq!(by_tx.block_number, U64::from(1));
+
+        assert!(load_tx_blob_sidecar(&provider, &store, B256::repeat_byte(0xcc), true)
+            .await
+            .is_none());
     }
 }

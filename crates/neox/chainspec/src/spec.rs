@@ -94,8 +94,14 @@ impl NeoXChainSpec {
 
     /// Returns whether the extended `PrepareRequest` format (full transactions instead of hashes)
     /// is active at a block height.
+    ///
+    /// Matches Neo X Geth's `ChainConfig.IsNeoXPrepareRequestExtension`: requires London and reads
+    /// `neoXPrepareRequestExtensionBlock` directly because this fork is intentionally excluded from
+    /// `inner.hardforks` and EIP-2124 `ForkId`.
     pub fn is_prepare_request_extension_active_at_block(&self, block_number: u64) -> bool {
-        self.is_fork_active_at_block(NeoXHardfork::PrepareRequestExtension, block_number)
+        self.neox.prepare_request_extension_block != NEOX_FORK_NEVER &&
+            block_number >= self.neox.prepare_request_extension_block &&
+            self.is_london_active_at_block(block_number)
     }
 
     /// Returns whether strict PKCS#7 unpadding is enforced for Anti-MEV transactions at a block
@@ -143,11 +149,14 @@ impl NeoXChainSpec {
         // Geth's `neoX*Block` fields are optional and a missing field means the fork never
         // activates. Install only scheduled forks so a sentinel never shows up as a future
         // hardfork in `display_hardforks` or the EIP-2124 fork filter.
+        //
+        // `neoXPrepareRequestExtensionBlock` is intentionally excluded from `inner.hardforks`
+        // (matching bane-main #688): it activates after timestamp-based forks and may be toggled
+        // without changing EIP-2124 `ForkId` hashes.
         let neox_forks = [
             (NeoXHardfork::Dkg, neox.dkg_block),
             (NeoXHardfork::AntiMev, neox.anti_mev_block),
             (NeoXHardfork::EthSignature, neox.eth_signature_block),
-            (NeoXHardfork::PrepareRequestExtension, neox.prepare_request_extension_block),
         ]
         .into_iter()
         .filter(|(_, block)| *block != NEOX_FORK_NEVER)
@@ -660,6 +669,9 @@ mod tests {
 
         assert_eq!(spec.chain().id(), NEOX_MAINNET_CHAIN_ID);
         assert_eq!(spec.genesis_hash(), NEOX_MAINNET_GENESIS_HASH);
+        assert_eq!(spec.neox.prepare_request_extension_block, 8_530_000);
+        assert!(!spec.is_prepare_request_extension_active_at_block(8_529_999));
+        assert!(spec.is_prepare_request_extension_active_at_block(8_530_000));
         assert_eq!(
             spec.genesis_header().mix_hash,
             b256!("eb59c093e3a02bfa4e0d4677d4769022cd9399bbc8b93ad1e892acd6a08aa533")
@@ -676,6 +688,40 @@ mod tests {
         assert_eq!(spec.neox.dkg_block, 1_990_080);
         assert_eq!(spec.neox.anti_mev_block, 2_088_000);
         assert_eq!(spec.neox.eth_signature_block, 3_750_000);
+        assert_eq!(spec.neox.prepare_request_extension_block, 11_388_000);
+        assert!(!spec.is_prepare_request_extension_active_at_block(11_387_999));
+        assert!(spec.is_prepare_request_extension_active_at_block(11_388_000));
+    }
+
+    #[test]
+    fn prepare_request_extension_is_excluded_from_fork_id() {
+        for (raw, post_height) in [
+            (NEOX_MAINNET_GENESIS_JSON, 8_530_000_u64),
+            (NEOX_TESTNET_GENESIS_JSON, 11_388_000_u64),
+        ] {
+            let spec = NeoXChainSpec::from_json(raw).expect("canonical spec");
+            let mut stripped: Genesis = serde_json::from_str(raw).expect("canonical genesis");
+            stripped.config.extra_fields.remove("neoXPrepareRequestExtensionBlock");
+            let stripped_spec =
+                NeoXChainSpec::from_genesis(stripped).expect("stripped canonical spec");
+
+            assert_eq!(spec.fork(NeoXHardfork::PrepareRequestExtension), ForkCondition::Never);
+            for head in [
+                Head { number: 0, timestamp: 0, ..Default::default() },
+                Head {
+                    number: post_height.saturating_sub(1),
+                    timestamp: 1_784_485_765,
+                    ..Default::default()
+                },
+                Head { number: post_height, timestamp: 1_784_485_765, ..Default::default() },
+            ] {
+                assert_eq!(spec.fork_id(&head), stripped_spec.fork_id(&head));
+                assert_eq!(
+                    spec.fork_filter(head).current(),
+                    stripped_spec.fork_filter(head).current()
+                );
+            }
+        }
     }
 
     #[test]

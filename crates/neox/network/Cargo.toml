@@ -29,6 +29,7 @@ futures.workspace = true
 tokio.workspace = true
 
 # misc
+serde = { workspace = true, features = ["derive"] }
 thiserror.workspace = true
 tracing.workspace = true
 

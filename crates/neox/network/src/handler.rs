@@ -4,7 +4,8 @@ use crate::{
     encode_frame,
     protocol::{DecodedMessage, MAX_MESSAGE_SIZE},
     BatchBlobs, BeaconLocalStatus, BeaconMessageId, BeaconStatus, BeaconVersion, Blobs,
-    GetBatchBlobs, GetBlobs, GetTransactions, NewBlobsRoot, NewBlockPacket, TransactionsPacket,
+    CachedBlobs, GetBatchBlobs, GetBlobs, GetCachedBlobs, GetTransactions, NewBlobsRoot,
+    NewBlockPacket, TransactionsPacket,
 };
 use alloy_eips::eip2124::{ForkHash, ForkId, Head};
 use alloy_primitives::{
@@ -115,19 +116,33 @@ pub enum BeaconEvent {
         /// Announcement.
         announcement: NewBlobsRoot,
     },
-    /// Beacon/2 transaction request.
+    /// Beacon/2 and Beacon/3 transaction request.
     GetTransactions {
         /// Remote peer identity.
         peer_id: PeerId,
         /// Request.
         request: GetTransactions,
     },
-    /// Beacon/2 transaction response.
+    /// Beacon/2 and Beacon/3 transaction response.
     Transactions {
         /// Remote peer identity.
         peer_id: PeerId,
         /// Response.
         response: TransactionsPacket,
+    },
+    /// Beacon/3 cached EIP-7594 blob request.
+    GetCachedBlobs {
+        /// Remote peer identity.
+        peer_id: PeerId,
+        /// Request.
+        request: GetCachedBlobs,
+    },
+    /// Beacon/3 cached EIP-7594 blob response.
+    CachedBlobs {
+        /// Remote peer identity.
+        peer_id: PeerId,
+        /// Response.
+        response: CachedBlobs,
     },
     /// Requests all sidecars belonging to one block.
     GetBlobs {
@@ -233,10 +248,14 @@ pub enum BeaconCommand {
     GetBatchBlobs(GetBatchBlobs),
     /// Return sidecars for several blocks.
     BatchBlobs(BatchBlobs),
-    /// Request consensus proposal transactions from a beacon/2 peer.
+    /// Request consensus proposal transactions from a beacon/2 or beacon/3 peer.
     GetTransactions(GetTransactions),
-    /// Reply to a beacon/2 transaction request.
+    /// Reply to a beacon/2 or beacon/3 transaction request.
     Transactions(TransactionsPacket),
+    /// Request cached EIP-7594 blobs by versioned hash from a beacon/3 peer.
+    GetCachedBlobs(GetCachedBlobs),
+    /// Reply to a beacon/3 cached-blob request.
+    CachedBlobs(CachedBlobs),
     /// Send an already RLP-encoded version-specific payload.
     Raw {
         /// Message identifier.
@@ -249,7 +268,10 @@ pub enum BeaconCommand {
 impl BeaconCommand {
     fn supported(&self, version: BeaconVersion) -> bool {
         match self {
-            Self::GetTransactions(_) | Self::Transactions(_) => version == BeaconVersion::V2,
+            Self::GetTransactions(_) | Self::Transactions(_) => {
+                matches!(version, BeaconVersion::V2 | BeaconVersion::V3)
+            }
+            Self::GetCachedBlobs(_) | Self::CachedBlobs(_) => version == BeaconVersion::V3,
             Self::Raw { message_id, .. } => (*message_id as u8) < version.message_count(),
             _ => true,
         }
@@ -260,7 +282,7 @@ impl BeaconCommand {
             Self::NewBlockHashes(value) => {
                 Some(encode_frame(BeaconMessageId::NewBlockHashes, &value))
             }
-            Self::NewBlock(value) => Some(encode_frame(BeaconMessageId::NewBlock, value.as_ref())),
+            Self::NewBlock(value) => Some(value.encoded(version)),
             Self::NewBlobsRoot(value) => Some(encode_frame(BeaconMessageId::NewBlobsRoot, &value)),
             Self::GetBlobs(value) => Some(encode_frame(BeaconMessageId::GetBlobs, &value)),
             Self::Blobs(value) => Some(value.encoded(version)),
@@ -268,11 +290,21 @@ impl BeaconCommand {
                 Some(encode_frame(BeaconMessageId::GetBatchBlobs, &value))
             }
             Self::BatchBlobs(value) => Some(value.encoded(version)),
-            Self::GetTransactions(value) if version == BeaconVersion::V2 => {
+            Self::GetTransactions(value)
+                if matches!(version, BeaconVersion::V2 | BeaconVersion::V3) =>
+            {
                 Some(encode_frame(BeaconMessageId::GetTransactions, &value))
             }
-            Self::Transactions(value) if version == BeaconVersion::V2 => {
+            Self::Transactions(value)
+                if matches!(version, BeaconVersion::V2 | BeaconVersion::V3) =>
+            {
                 Some(encode_frame(BeaconMessageId::Transactions, &value))
+            }
+            Self::GetCachedBlobs(value) if version == BeaconVersion::V3 => {
+                Some(encode_frame(BeaconMessageId::GetCachedBlobs, &value))
+            }
+            Self::CachedBlobs(value) if version == BeaconVersion::V3 => {
+                Some(encode_frame(BeaconMessageId::CachedBlobs, &value))
             }
             Self::Raw { message_id, payload } if (message_id as u8) < version.message_count() => {
                 let mut frame = BytesMut::with_capacity(payload.len() + 1);
@@ -280,7 +312,11 @@ impl BeaconCommand {
                 frame.extend_from_slice(&payload);
                 Some(frame)
             }
-            Self::GetTransactions(_) | Self::Transactions(_) | Self::Raw { .. } => None,
+            Self::GetTransactions(_) |
+            Self::Transactions(_) |
+            Self::GetCachedBlobs(_) |
+            Self::CachedBlobs(_) |
+            Self::Raw { .. } => None,
         }
     }
 }
@@ -544,6 +580,39 @@ impl BeaconProtocol {
             .values()
             .filter(|peer| {
                 command.supported(peer.version) && peer.sender.try_send(command.clone()).is_ok()
+            })
+            .count()
+    }
+
+    /// Encodes and broadcasts a `NewBlock` packet using each peer's negotiated wire format.
+    pub fn broadcast_new_block(&self, packet: &NewBlockPacket) -> usize {
+        let mut legacy_payload: Option<Bytes> = None;
+        let mut v3_payload: Option<Bytes> = None;
+        self.inner
+            .peers
+            .lock()
+            .expect("beacon peers lock poisoned")
+            .values()
+            .filter(|peer| {
+                let payload = match peer.version {
+                    BeaconVersion::V1 | BeaconVersion::V2 => legacy_payload
+                        .get_or_insert_with(|| {
+                            let mut buf = BytesMut::new();
+                            packet.encode_payload_for_version(peer.version, &mut buf);
+                            Bytes::from(buf.freeze())
+                        })
+                        .clone(),
+                    BeaconVersion::V3 => v3_payload
+                        .get_or_insert_with(|| {
+                            let mut buf = BytesMut::new();
+                            packet.encode_payload_for_version(BeaconVersion::V3, &mut buf);
+                            Bytes::from(buf.freeze())
+                        })
+                        .clone(),
+                };
+                peer.sender
+                    .try_send(BeaconCommand::Raw { message_id: BeaconMessageId::NewBlock, payload })
+                    .is_ok()
             })
             .count()
     }
@@ -916,6 +985,12 @@ impl BeaconConnection {
             }
             DecodedMessage::Transactions(response) => {
                 BeaconEvent::Transactions { peer_id: self.peer_id, response }
+            }
+            DecodedMessage::GetCachedBlobs(request) => {
+                BeaconEvent::GetCachedBlobs { peer_id: self.peer_id, request }
+            }
+            DecodedMessage::CachedBlobs(response) => {
+                BeaconEvent::CachedBlobs { peer_id: self.peer_id, response }
             }
         };
         let droppable =
@@ -1437,22 +1512,81 @@ mod tests {
     }
 
     #[test]
-    fn transaction_requests_are_beacon2_only() {
+    fn transaction_requests_are_beacon2_and_3_and_cached_blobs_are_beacon3_only() {
         let request = transactions_request(7, vec![B256::repeat_byte(0x11)]);
         assert!(BeaconCommand::GetTransactions(request.clone())
             .encoded(BeaconVersion::V1)
             .is_none());
-        let encoded =
-            BeaconCommand::GetTransactions(request.clone()).encoded(BeaconVersion::V2).unwrap();
-        assert_eq!(encoded[0], BeaconMessageId::GetTransactions as u8);
+        for version in [BeaconVersion::V2, BeaconVersion::V3] {
+            let encoded = BeaconCommand::GetTransactions(request.clone()).encoded(version).unwrap();
+            assert_eq!(encoded[0], BeaconMessageId::GetTransactions as u8);
+            assert_eq!(
+                DecodedMessage::decode(version, BeaconMessageId::GetTransactions, &encoded[1..])
+                    .unwrap(),
+                DecodedMessage::GetTransactions(request.clone())
+            );
+        }
+
+        let blob_req = crate::cached_blobs_request(9, vec![B256::repeat_byte(0x22)]);
+        assert!(BeaconCommand::GetCachedBlobs(blob_req.clone())
+            .encoded(BeaconVersion::V1)
+            .is_none());
+        assert!(BeaconCommand::GetCachedBlobs(blob_req.clone())
+            .encoded(BeaconVersion::V2)
+            .is_none());
+        let encoded_blobs =
+            BeaconCommand::GetCachedBlobs(blob_req.clone()).encoded(BeaconVersion::V3).unwrap();
+        assert_eq!(encoded_blobs[0], BeaconMessageId::GetCachedBlobs as u8);
         assert_eq!(
             DecodedMessage::decode(
-                BeaconVersion::V2,
-                BeaconMessageId::GetTransactions,
-                &encoded[1..],
+                BeaconVersion::V3,
+                BeaconMessageId::GetCachedBlobs,
+                &encoded_blobs[1..],
             )
             .unwrap(),
-            DecodedMessage::GetTransactions(request)
+            DecodedMessage::GetCachedBlobs(blob_req)
+        );
+    }
+
+    #[test]
+    fn broadcast_new_block_encodes_version_specific_wire_frames() {
+        let protocol = protocol();
+        let v2_peer = PeerId::random();
+        let v3_peer = PeerId::random();
+        let (v2_tx, mut v2_rx) = mpsc::channel(BEACON_COMMAND_QUEUE_CAPACITY);
+        let (v3_tx, mut v3_rx) = mpsc::channel(BEACON_COMMAND_QUEUE_CAPACITY);
+        protocol.inner.peers.lock().unwrap().extend([
+            (v2_peer, BeaconPeerCommands { version: BeaconVersion::V2, sender: v2_tx }),
+            (v3_peer, BeaconPeerCommands { version: BeaconVersion::V3, sender: v3_tx }),
+        ]);
+
+        let packet = NewBlockPacket {
+            block: reth_ethereum_primitives::Block::default(),
+            total_difficulty: U256::from(1),
+        };
+        assert_eq!(protocol.broadcast_new_block(&packet), 2);
+
+        let BeaconCommand::Raw { message_id: v2_id, payload: v2_payload } =
+            v2_rx.try_recv().unwrap()
+        else {
+            panic!("expected raw command")
+        };
+        assert_eq!(v2_id, BeaconMessageId::NewBlock);
+        assert_eq!(
+            DecodedMessage::decode(BeaconVersion::V2, v2_id, &v2_payload).unwrap(),
+            DecodedMessage::NewBlock(Box::new(packet.clone()))
+        );
+
+        let BeaconCommand::Raw { message_id: v3_id, payload: v3_payload } =
+            v3_rx.try_recv().unwrap()
+        else {
+            panic!("expected raw command")
+        };
+        assert_eq!(v3_id, BeaconMessageId::NewBlock);
+        assert_ne!(v2_payload, v3_payload);
+        assert_eq!(
+            DecodedMessage::decode(BeaconVersion::V3, v3_id, &v3_payload).unwrap(),
+            DecodedMessage::NewBlock(Box::new(packet))
         );
     }
 }

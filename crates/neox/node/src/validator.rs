@@ -188,6 +188,7 @@ pub struct DbftRoundState {
     validators: Vec<Address>,
     quorum: usize,
     anti_mev: bool,
+    prepare_request_extension: bool,
     current_view: u8,
     views: HashMap<u8, ViewState>,
     /// Each validator's latest authenticated `ChangeView` request: `(target view, message)`.
@@ -224,6 +225,7 @@ impl DbftRoundState {
             validators,
             quorum,
             anti_mev,
+            prepare_request_extension: false,
             current_view: 0,
             views,
             change_views: HashMap::new(),
@@ -232,6 +234,12 @@ impl DbftRoundState {
             dkg_indices: None,
             dkg_state: None,
         })
+    }
+
+    /// Configures whether this height enforces the V1 extended `PrepareRequest` wire format.
+    pub const fn with_prepare_request_extension(mut self, enabled: bool) -> Self {
+        self.prepare_request_extension = enabled;
+        self
     }
 
     /// Installs the canonical one-based DKG index map and current `KeyManagement` public keys.
@@ -371,7 +379,7 @@ impl DbftRoundState {
             .collect::<Vec<_>>();
         preparations.sort_unstable_by_key(|((_, _, validator_index), _)| *validator_index);
         for (_, message) in preparations {
-            recovery.add_message(message)?;
+            recovery.add_message_with_extension(message, self.prepare_request_extension)?;
         }
 
         if let Some(previous_view) = self.current_view.checked_sub(1) {
@@ -384,7 +392,7 @@ impl DbftRoundState {
                 .collect::<Vec<_>>();
             change_views.sort_unstable_by_key(|((_, _, validator_index), _)| *validator_index);
             for (_, message) in change_views {
-                recovery.add_message(message)?;
+                recovery.add_message_with_extension(message, self.prepare_request_extension)?;
             }
         }
 
@@ -477,7 +485,9 @@ impl DbftRoundState {
         let data = proposal
             .consensus_data()
             .map_err(|error| DbftStateError::InvalidPayload(error.to_string()))?;
-        let DbftDecodedPayload::PrepareRequest(request) = data.decoded_payload()? else {
+        let DbftDecodedPayload::PrepareRequest(request) =
+            data.decoded_payload_with_extension(self.prepare_request_extension)?
+        else {
             return Err(DbftStateError::MissingProposal(view));
         };
         if !proposal_header_matches(&request.sealing_proposal, header)? {
@@ -560,7 +570,7 @@ impl DbftRoundState {
         let data = message
             .consensus_data()
             .map_err(|error| DbftStateError::InvalidPayload(error.to_string()))?;
-        let payload = data.decoded_payload()?;
+        let payload = data.decoded_payload_with_extension(self.prepare_request_extension)?;
         let index = usize::from(data.validator_index);
         let expected = self.validators.get(index).copied().ok_or(
             DbftStateError::ValidatorIndexOutOfBounds {
@@ -1097,7 +1107,8 @@ mod tests {
     use reth_neox_evm::governance_current_consensus_storage_key;
     use reth_neox_network::{
         DbftChangeView, DbftChangeViewReason, DbftCommit, DbftConsensusData, DbftPreCommit,
-        DbftPrepareRequest, DbftPrepareResponse, DbftRecoveryRequest,
+        DbftPrepareRequest, DbftPrepareRequestTransactions, DbftPrepareResponse,
+        DbftRecoveryRequest,
     };
 
     struct Validator {
@@ -1220,8 +1231,7 @@ mod tests {
     fn prepare_round(round: &mut DbftRoundState, validators: &[Validator], header: Header) -> B256 {
         let proposal = DbftPrepareRequest {
             sealing_proposal: header,
-            transaction_hashes: Vec::new(),
-            transactions: Vec::new(),
+            transactions: DbftPrepareRequestTransactions::Hashes(Vec::new()),
             parent_seal_hash_v0: None,
             parent_extra: None,
         };
@@ -1268,8 +1278,7 @@ mod tests {
         assert_eq!(round.quorum(), 5);
         let proposal = DbftPrepareRequest {
             sealing_proposal: anti_mev_header(),
-            transaction_hashes: Vec::new(),
-            transactions: Vec::new(),
+            transactions: DbftPrepareRequestTransactions::Hashes(Vec::new()),
             parent_seal_hash_v0: None,
             parent_extra: None,
         };
@@ -1785,8 +1794,7 @@ mod tests {
         let mut source = DbftRoundState::new(42, accounts.clone(), true).unwrap();
         let proposal = DbftPrepareRequest {
             sealing_proposal: anti_mev_header(),
-            transaction_hashes: Vec::new(),
-            transactions: Vec::new(),
+            transactions: DbftPrepareRequestTransactions::Hashes(Vec::new()),
             parent_seal_hash_v0: None,
             parent_extra: None,
         };
@@ -1841,5 +1849,50 @@ mod tests {
             DbftRoundProgress::PreCommitted { view: 0, votes: 5 }
         );
         assert_eq!(round.proposal(0).unwrap().hash(), proposal_hash);
+    }
+
+    #[test]
+    fn round_state_enforces_prepare_request_extension_format() {
+        use alloy_consensus::TxEip1559;
+        use alloy_primitives::{Signature, TxKind};
+        use reth_ethereum_primitives::{Transaction, TransactionSigned};
+
+        let validators = validators();
+        let accounts = validators.iter().map(|validator| validator.account).collect::<Vec<_>>();
+        let tx = TransactionSigned::new_unhashed(
+            Transaction::Eip1559(TxEip1559 {
+                nonce: 1,
+                gas_limit: 21_000,
+                to: TxKind::Call(Address::repeat_byte(0x11)),
+                ..Default::default()
+            }),
+            Signature::test_signature(),
+        );
+        let v1_proposal = DbftPrepareRequest {
+            sealing_proposal: Header { number: 42, ..Default::default() },
+            transactions: DbftPrepareRequestTransactions::Transactions(vec![tx.clone()]),
+            parent_seal_hash_v0: None,
+            parent_extra: None,
+        };
+        let v0_proposal = DbftPrepareRequest {
+            sealing_proposal: Header { number: 42, ..Default::default() },
+            transactions: DbftPrepareRequestTransactions::Hashes(vec![*tx.tx_hash()]),
+            parent_seal_hash_v0: None,
+            parent_extra: None,
+        };
+
+        let v1_msg =
+            signed_message(&validators[0], 42, 0, 0, DbftMessageType::PrepareRequest, &v1_proposal);
+        let v0_msg =
+            signed_message(&validators[0], 42, 0, 0, DbftMessageType::PrepareRequest, &v0_proposal);
+
+        let mut pre_fork = DbftRoundState::new(42, accounts.clone(), false).unwrap();
+        assert!(matches!(pre_fork.process(Arc::clone(&v1_msg)), Err(DbftStateError::Payload(_))));
+        assert_eq!(pre_fork.process(Arc::clone(&v0_msg)).unwrap(), DbftRoundProgress::Accepted);
+
+        let mut post_fork =
+            DbftRoundState::new(42, accounts, false).unwrap().with_prepare_request_extension(true);
+        assert!(matches!(post_fork.process(v0_msg), Err(DbftStateError::Payload(_))));
+        assert_eq!(post_fork.process(v1_msg).unwrap(), DbftRoundProgress::Accepted);
     }
 }

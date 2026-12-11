@@ -44,13 +44,30 @@ previous_previous_previous_tip_under_review = "0b3475a83e0712beb3d1f639ea467c55c
 [neox_geth]
 repository = "https://github.com/bane-labs/go-ethereum"
 branch = "bane-main"
-commit = "da96fc385d"
-version = "0.7.0-dev"
-# Synced to bane-main on 2026-11-23; this is the new oracle tip. MainNet/T4 genesis,
-# antimev/, and crypto/tpke/ are byte-unchanged from f5d768e8a9, so the vendored genesis
-# fingerprints and cross-implementation vectors below remain valid.
-tip_under_review = "da96fc385d"
+commit = "3255f57de8526ce8560c602ed9c00fa7703b99df"
+version = "0.7.1-dev"
+# Synced to bane-main tip on 2026-12-12. antimev/ and crypto/tpke/ remain byte-unchanged from
+# f5d768e8a9, while public MainNet/TestNet genesis configs updated eip170Block and scheduled
+# neoXPrepareRequestExtensionBlock.
+tip_under_review = "3255f57de852"
 tip_delta_commits = 258
+# Changes from da96fc385d through 3255f57de852:
+# - 242f59a021 (#655): fixed Rust wire alignment to Geth's 2nd-slot replacement
+#   (`DbftPrepareRequestTransactions`), fixed `DbftRecoveryMessage` `block_index` propagation on
+#   embedded `PrepareRequest`, enforced fork-height decoding in `DbftProtocol` and `DbftRoundState`,
+#   and implemented panic-free V1 blob sidecar recovery via `beacon/3` `GetCachedBlobs`/`CachedBlobs`
+#   and `beacon/2` `GetTransactions` fallback.
+# - 8ee40380cf (#685): implemented `BEACON/3` (`NewBlockPacket3` + `GetCachedBlobs`/`CachedBlobs`),
+#   updated `NeoXNetworkBuilder` to register `beacon/2,3`, and removed `beacon/1` registration.
+# - 92888e832e (#686), e3b046ccfb (#690), 14b97198bc: synced `genesis_mainnet.json` and
+#   `genesis_testnet.json` (`eip170Block: 0`, `neoXPrepareRequestExtensionBlock` TestNet `11388000`
+#   and MainNet `8530000`).
+# - cf53475c15 (#688): excluded `NeoXPrepareRequestExtensionBlock` from EIP-2124 `ForkId` /
+#   `ForkFilter` on both `eth` and `beacon`.
+# - d63658bff2 (#691): added live dBFT consensus status observability (`DbftNodeInfo`, `DbftRole`,
+#   `neox.sync.dbft_round_{height,view}` gauges, and `neox_dbftStatus` JSON-RPC method).
+# - c5c8c8fcef (#696): verified Rust's `Option<Address>` Anti-MEV cache filter already handles
+#   contract creation (`tx.to().is_none()`) safely without panicking.
 # Changes since the f5d768e8a9 baseline (2026-11-23, see
 # docs/neox/reports/2026-11-23-GETH-DELTA.md):
 # - 8410f2bfba / da96fc385d (#683): consensus/dbft removed the Prague enforcement that
@@ -62,18 +79,10 @@ tip_delta_commits = 258
 #   the beacon path)
 # Changes since the previous b51d712adf baseline (bane-specific; the v1.17.7 upstream merge
 # is omitted - see docs/neox/reports/2026-11-16-GETH-DELTA.md for the full disposition):
-# - 242f59a021 (#655): extended PrepareRequest format behind the new optional
-#   neoXPrepareRequestExtensionBlock fork (privnet-only at block 5; not scheduled on Neo X)
-#   and a dbft/0 message size raise 4->10 MiB (applied: DBFT_MAX_MESSAGE_SIZE now 10 MiB).
-#   Ported to Rust: `prepare_request_extension_block` genesis field +
-#   `NeoXHardfork::PrepareRequestExtension`, `DbftPrepareRequest` V1 full-transaction
-#   wire format, primary fills `transactions` when the fork is active, proposal
-#   recovery accepts embedded transactions without beacon/2 fetch.
 # - 0b58eff7bc (#679): seal hash commits to BlockAccessListHash/SlotNumber when present
 #   (applied: unsigned_header keeps the fields; no-op on current networks)
 # - b6c5233579: fork-pinned parentBeaconRoot (zero hash from Amsterdam, empty root before)
 #   and zero post-Amsterdam slotNumber (applied: consensus-engine validation)
-# - BEACON3 protocol version added, BEACON1 removed; peers negotiate beacon/2, pending work
 # - 652aa73f0b (#673), 3c48807e63 (#675), 49654299a0: geth-internal liveness/perf, no action
 # - a3a768dff4 (#678): from Prague, calls to an EIP-7702 delegation whose target is blacklisted
 #   revert (applied: NeoXPrecompiles resolves the delegation target and enforces the blacklist)
@@ -97,12 +106,12 @@ tip_delta_commits = 258
 
 [neox_geth.genesis.mainnet]
 path = "crates/neox/chainspec/res/genesis_mainnet.json"
-sha256 = "5226a767c0f608cdb3e56a336225890703baad4dfcdcb6518ba965f59fbfc8b1"
+sha256 = "e3dd035c414b28bf1f29db279d8a40359e63b0b9b4f3ce4d0764a7bb76f9239c"
 chain_id = 47763
 
 [neox_geth.genesis.testnet]
 path = "crates/neox/chainspec/res/genesis_testnet.json"
-sha256 = "538dc0fa25402227591034af314c1f448e4432a16c9aa0bccbeb8e114efa1aa1"
+sha256 = "acf4b6d466c04e1780df1068c21d4375e3086b6f89261d98e4641a3673d4af83"
 chain_id = 12227332
 
 # Offline cross-implementation vectors captured from the oracle commit above.

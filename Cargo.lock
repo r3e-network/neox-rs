@@ -9511,6 +9511,7 @@ dependencies = [
  "reth-neox-chainspec",
  "reth-network",
  "reth-network-api",
+ "serde",
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",

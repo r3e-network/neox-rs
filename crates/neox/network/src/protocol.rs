@@ -1,12 +1,12 @@
-//! Wire types for Neo X's `beacon/1` and `beacon/2` protocols.
+//! Wire types for Neo X's `beacon/1`, `beacon/2`, and `beacon/3` protocols.
 
 use alloy_eips::{
     eip2124::ForkId,
     eip4844::{Blob, BlobTransactionSidecar, Bytes48},
     eip7594::{BlobTransactionSidecarEip7594, BlobTransactionSidecarVariant},
 };
-use alloy_primitives::{bytes::BufMut, B256, U256};
-use alloy_rlp::{Decodable, Encodable, RlpDecodable, RlpEncodable};
+use alloy_primitives::{bytes::BufMut, keccak256, Bytes, B256, U256};
+use alloy_rlp::{Decodable, Encodable, Header, RlpDecodable, RlpEncodable};
 use reth_eth_wire::{protocol::Protocol, Capability};
 use reth_eth_wire_types::{
     message::RequestPair, BlockHashNumber, GetPooledTransactions, NewBlockHashes,
@@ -23,8 +23,10 @@ pub const MAX_MESSAGE_SIZE: usize = 10 * 1024 * 1024;
 pub enum BeaconVersion {
     /// Original protocol with the legacy blob-sidecar encoding.
     V1 = 1,
-    /// Current protocol with head number and transaction retrieval.
+    /// Protocol with head number and transaction retrieval.
     V2 = 2,
+    /// Current protocol adding EIP-7594 cached-blob retrieval and `NewBlockPacket3`.
+    V3 = 3,
 }
 
 impl BeaconVersion {
@@ -43,6 +45,7 @@ impl BeaconVersion {
         match self {
             Self::V1 => 8,
             Self::V2 => 10,
+            Self::V3 => 12,
         }
     }
 }
@@ -67,10 +70,14 @@ pub enum BeaconMessageId {
     GetBatchBlobs = 0x06,
     /// Returns sidecars for multiple blocks.
     BatchBlobs = 0x07,
-    /// Requests transactions by hash. Beacon/2 only.
+    /// Requests transactions by hash. Beacon/2 and Beacon/3.
     GetTransactions = 0x08,
-    /// Returns requested transactions. Beacon/2 only.
+    /// Returns requested transactions. Beacon/2 and Beacon/3.
     Transactions = 0x09,
+    /// Requests cached EIP-7594 blobs by versioned hash. Beacon/3 only.
+    GetCachedBlobs = 0x0A,
+    /// Returns cached EIP-7594 blobs, commitments, and cell proofs. Beacon/3 only.
+    CachedBlobs = 0x0B,
 }
 
 impl TryFrom<u8> for BeaconMessageId {
@@ -88,6 +95,8 @@ impl TryFrom<u8> for BeaconMessageId {
             0x07 => Ok(Self::BatchBlobs),
             0x08 => Ok(Self::GetTransactions),
             0x09 => Ok(Self::Transactions),
+            0x0A => Ok(Self::GetCachedBlobs),
+            0x0B => Ok(Self::CachedBlobs),
             other => Err(other),
         }
     }
@@ -135,6 +144,16 @@ impl BeaconLocalStatus {
                 fork_id,
                 blob_sync: self.blob_sync,
             }),
+            BeaconVersion::V3 => BeaconStatus::V3(BeaconStatusV2 {
+                protocol_version: version as u32,
+                network_id: self.network_id,
+                total_difficulty: self.total_difficulty,
+                head: self.head,
+                head_number: self.head_number,
+                genesis: self.genesis,
+                fork_id,
+                blob_sync: self.blob_sync,
+            }),
         }
     }
 }
@@ -158,10 +177,10 @@ pub struct BeaconStatusV1 {
     pub blob_sync: bool,
 }
 
-/// `beacon/2` status packet.
+/// `beacon/2` and `beacon/3` status packet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, RlpEncodable, RlpDecodable)]
 pub struct BeaconStatusV2 {
-    /// Negotiated protocol version, always two.
+    /// Negotiated protocol version (`2` or `3`).
     pub protocol_version: u32,
     /// Devp2p network identifier.
     pub network_id: u64,
@@ -186,6 +205,8 @@ pub enum BeaconStatus {
     V1(BeaconStatusV1),
     /// Beacon/2 status.
     V2(BeaconStatusV2),
+    /// Beacon/3 status.
+    V3(BeaconStatusV2),
 }
 
 impl BeaconStatus {
@@ -194,6 +215,7 @@ impl BeaconStatus {
         match version {
             BeaconVersion::V1 => BeaconStatusV1::decode(payload).map(Self::V1),
             BeaconVersion::V2 => BeaconStatusV2::decode(payload).map(Self::V2),
+            BeaconVersion::V3 => BeaconStatusV2::decode(payload).map(Self::V3),
         }
     }
 
@@ -201,7 +223,7 @@ impl BeaconStatus {
     pub fn encoded(self) -> alloy_primitives::bytes::BytesMut {
         match self {
             Self::V1(status) => encode_frame(BeaconMessageId::Status, &status),
-            Self::V2(status) => encode_frame(BeaconMessageId::Status, &status),
+            Self::V2(status) | Self::V3(status) => encode_frame(BeaconMessageId::Status, &status),
         }
     }
 
@@ -209,7 +231,7 @@ impl BeaconStatus {
     pub const fn protocol_version(self) -> u32 {
         match self {
             Self::V1(status) => status.protocol_version,
-            Self::V2(status) => status.protocol_version,
+            Self::V2(status) | Self::V3(status) => status.protocol_version,
         }
     }
 
@@ -217,7 +239,7 @@ impl BeaconStatus {
     pub const fn network_id(self) -> u64 {
         match self {
             Self::V1(status) => status.network_id,
-            Self::V2(status) => status.network_id,
+            Self::V2(status) | Self::V3(status) => status.network_id,
         }
     }
 
@@ -225,7 +247,7 @@ impl BeaconStatus {
     pub const fn head(self) -> B256 {
         match self {
             Self::V1(status) => status.head,
-            Self::V2(status) => status.head,
+            Self::V2(status) | Self::V3(status) => status.head,
         }
     }
 
@@ -233,7 +255,7 @@ impl BeaconStatus {
     pub const fn head_number(self) -> Option<u64> {
         match self {
             Self::V1(_) => None,
-            Self::V2(status) => Some(status.head_number),
+            Self::V2(status) | Self::V3(status) => Some(status.head_number),
         }
     }
 
@@ -241,7 +263,7 @@ impl BeaconStatus {
     pub const fn total_difficulty(self) -> U256 {
         match self {
             Self::V1(status) => status.total_difficulty,
-            Self::V2(status) => status.total_difficulty,
+            Self::V2(status) | Self::V3(status) => status.total_difficulty,
         }
     }
 
@@ -249,7 +271,7 @@ impl BeaconStatus {
     pub const fn genesis(self) -> B256 {
         match self {
             Self::V1(status) => status.genesis,
-            Self::V2(status) => status.genesis,
+            Self::V2(status) | Self::V3(status) => status.genesis,
         }
     }
 
@@ -257,7 +279,7 @@ impl BeaconStatus {
     pub const fn fork_id(self) -> ForkId {
         match self {
             Self::V1(status) => status.fork_id,
-            Self::V2(status) => status.fork_id,
+            Self::V2(status) | Self::V3(status) => status.fork_id,
         }
     }
 
@@ -265,7 +287,7 @@ impl BeaconStatus {
     pub const fn blob_sync(self) -> bool {
         match self {
             Self::V1(status) => status.blob_sync,
-            Self::V2(status) => status.blob_sync,
+            Self::V2(status) | Self::V3(status) => status.blob_sync,
         }
     }
 }
@@ -277,6 +299,99 @@ pub struct NewBlockPacket {
     pub block: Block,
     /// Total difficulty including this block.
     pub total_difficulty: U256,
+}
+
+impl NewBlockPacket {
+    /// Encodes the packet payload (without message ID) for `version`.
+    ///
+    /// `beacon/1` and `beacon/2` use `[Block, TD]`, whereas `beacon/3` uses `NewBlockPacket3`:
+    /// `[Block, TD, AccessList]`, where a pre-Amsterdam nil access list encodes as empty list
+    /// `0xc0`.
+    pub fn encode_payload_for_version(&self, version: BeaconVersion, out: &mut dyn BufMut) {
+        match version {
+            BeaconVersion::V1 | BeaconVersion::V2 => self.encode(out),
+            BeaconVersion::V3 => {
+                const EMPTY_LIST: [u8; 1] = [0xc0];
+                let payload_length =
+                    self.block.length() + self.total_difficulty.length() + EMPTY_LIST.len();
+                Header { list: true, payload_length }.encode(out);
+                self.block.encode(out);
+                self.total_difficulty.encode(out);
+                out.put_slice(&EMPTY_LIST);
+            }
+        }
+    }
+
+    /// Encodes this packet as a complete capability-local frame for `version`.
+    pub fn encoded(&self, version: BeaconVersion) -> alloy_primitives::bytes::BytesMut {
+        let payload_len = match version {
+            BeaconVersion::V1 | BeaconVersion::V2 => self.length(),
+            BeaconVersion::V3 => {
+                let inner_len = self.block.length() + self.total_difficulty.length() + 1;
+                Header { list: true, payload_length: inner_len }.length() + inner_len
+            }
+        };
+        let mut frame = alloy_primitives::bytes::BytesMut::with_capacity(payload_len + 1);
+        frame.put_u8(BeaconMessageId::NewBlock as u8);
+        self.encode_payload_for_version(version, &mut frame);
+        frame
+    }
+
+    /// Decodes a `NewBlock` payload (without message ID) according to `version`.
+    pub fn decode_for_version(version: BeaconVersion, payload: &[u8]) -> alloy_rlp::Result<Self> {
+        match version {
+            BeaconVersion::V1 | BeaconVersion::V2 => decode_exact(payload),
+            BeaconVersion::V3 => {
+                let mut buf = payload;
+                let mut list = Header::decode_bytes(&mut buf, true)?;
+                if !buf.is_empty() {
+                    return Err(alloy_rlp::Error::UnexpectedLength);
+                }
+                let block = Block::decode(&mut list)?;
+                let total_difficulty = U256::decode(&mut list)?;
+                let access_list_raw = take_rlp_item(&mut list)?;
+                if !list.is_empty() {
+                    return Err(alloy_rlp::Error::ListLengthMismatch { expected: 3, got: 4 });
+                }
+                let mut bal_check = access_list_raw;
+                let bal_header = Header::decode(&mut bal_check)?;
+                if !bal_header.list {
+                    return Err(alloy_rlp::Error::UnexpectedString);
+                }
+                let is_empty_list = access_list_raw == [0xc0];
+                match block.header.block_access_list_hash {
+                    Some(expected) => {
+                        if is_empty_list {
+                            return Err(alloy_rlp::Error::Custom(
+                                "missing block access list for header with block_access_list_hash",
+                            ));
+                        }
+                        if keccak256(access_list_raw) != expected {
+                            return Err(alloy_rlp::Error::Custom("block access list hash mismatch"));
+                        }
+                    }
+                    None => {
+                        if !is_empty_list {
+                            return Err(alloy_rlp::Error::Custom(
+                                "unexpected non-empty block access list before Amsterdam",
+                            ));
+                        }
+                    }
+                }
+                Ok(Self { block, total_difficulty })
+            }
+        }
+    }
+}
+
+fn take_rlp_item<'a>(buf: &mut &'a [u8]) -> alloy_rlp::Result<&'a [u8]> {
+    let item = *buf;
+    let header = Header::decode(buf)?;
+    let header_length = item.len() - buf.len();
+    let item_length = header_length + header.payload_length;
+    let (item, remaining) = item.split_at(item_length);
+    *buf = remaining;
+    Ok(item)
 }
 
 /// Blob-sidecar availability announcement.
@@ -460,7 +575,7 @@ impl Blobs {
                         .collect(),
                 })
             }
-            BeaconVersion::V2 => {
+            BeaconVersion::V2 | BeaconVersion::V3 => {
                 let response: VersionedBlobs = decode_exact(payload)?;
                 Ok(Self {
                     request_id: response.request_id,
@@ -490,7 +605,7 @@ impl Blobs {
                         .collect(),
                 },
             ),
-            BeaconVersion::V2 => encode_frame(
+            BeaconVersion::V2 | BeaconVersion::V3 => encode_frame(
                 BeaconMessageId::Blobs,
                 &VersionedBlobs {
                     request_id: self.request_id,
@@ -518,7 +633,7 @@ impl BatchBlobs {
                         .collect(),
                 })
             }
-            BeaconVersion::V2 => {
+            BeaconVersion::V2 | BeaconVersion::V3 => {
                 let response: VersionedBatchBlobs = decode_exact(payload)?;
                 Ok(Self {
                     request_id: response.request_id,
@@ -558,7 +673,7 @@ impl BatchBlobs {
                         .collect(),
                 },
             ),
-            BeaconVersion::V2 => encode_frame(
+            BeaconVersion::V2 | BeaconVersion::V3 => encode_frame(
                 BeaconMessageId::BatchBlobs,
                 &VersionedBatchBlobs {
                     request_id: self.request_id,
@@ -575,16 +690,52 @@ impl BatchBlobs {
     }
 }
 
-/// Beacon/2 transaction request.
+/// Beacon/2 and Beacon/3 transaction request.
 pub type GetTransactions = RequestPair<GetPooledTransactions>;
 
-/// Beacon/2 transaction response. Blob transactions retain their full sidecars, matching Geth's
-/// pooled transaction RLP rather than the sidecar-less block-body encoding.
+/// Beacon/2 and Beacon/3 transaction response. Blob transactions retain their full sidecars,
+/// matching Geth's pooled transaction RLP rather than the sidecar-less block-body encoding.
 pub type TransactionsPacket = RequestPair<PooledTransactions<PooledTransactionVariant>>;
 
-/// Creates a beacon/2 transaction request with its correlation identifier.
+/// Requests cached EIP-7594 blobs, commitments, and cell proofs by versioned hash (`beacon/3`).
+#[derive(Debug, Clone, PartialEq, Eq, RlpEncodable, RlpDecodable)]
+pub struct GetCachedBlobs {
+    /// Request/response correlation identifier.
+    pub request_id: u64,
+    /// Blob versioned hashes requested from the peer's cache/pool.
+    pub hashes: Vec<B256>,
+}
+
+/// Cached EIP-7594 blob bundle returned by `beacon/3` `CachedBlobs`.
+///
+/// Field order matches Neo X Geth's `CachedBlobsResponse`: `Commitments`, `Blobs`, `Proofs`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, RlpEncodable, RlpDecodable)]
+pub struct CachedBlobsBundle {
+    /// 48-byte KZG commitments, one per returned blob.
+    pub commitments: Vec<Bytes>,
+    /// 131,072-byte blobs, one per returned blob.
+    pub blobs: Vec<Bytes>,
+    /// 48-byte EIP-7594 cell proofs (`128` proofs per blob).
+    pub proofs: Vec<Bytes>,
+}
+
+/// Correlated cached-blob response (`beacon/3`).
+#[derive(Debug, Clone, PartialEq, Eq, RlpEncodable, RlpDecodable)]
+pub struct CachedBlobs {
+    /// Request/response correlation identifier.
+    pub request_id: u64,
+    /// Cached commitments, blobs, and cell proofs.
+    pub blobs: CachedBlobsBundle,
+}
+
+/// Creates a `beacon/2` or `beacon/3` transaction request with its correlation identifier.
 pub const fn transactions_request(request_id: u64, hashes: Vec<B256>) -> GetTransactions {
     RequestPair { request_id, message: GetPooledTransactions(hashes) }
+}
+
+/// Creates a `beacon/3` cached-blob request with its correlation identifier.
+pub const fn cached_blobs_request(request_id: u64, hashes: Vec<B256>) -> GetCachedBlobs {
+    GetCachedBlobs { request_id, hashes }
 }
 
 /// Creates a Neo X block-hash announcement packet.
@@ -592,12 +743,17 @@ pub fn block_hash_announcement(hash: B256, number: u64) -> NewBlockHashes {
     NewBlockHashes(vec![BlockHashNumber { hash, number }])
 }
 
-/// Creates a beacon/2 transaction response with the request identifier preserved.
+/// Creates a `beacon/2` or `beacon/3` transaction response with the request identifier preserved.
 pub const fn transactions_response(
     request_id: u64,
     transactions: Vec<PooledTransactionVariant>,
 ) -> TransactionsPacket {
     RequestPair { request_id, message: PooledTransactions(transactions) }
+}
+
+/// Creates a `beacon/3` cached-blob response with the request identifier preserved.
+pub const fn cached_blobs_response(request_id: u64, blobs: CachedBlobsBundle) -> CachedBlobs {
+    CachedBlobs { request_id, blobs }
 }
 
 /// Encodes a message identifier followed by one RLP value.
@@ -634,6 +790,8 @@ pub(crate) enum DecodedMessage {
     BatchBlobs(BatchBlobs),
     GetTransactions(GetTransactions),
     Transactions(TransactionsPacket),
+    GetCachedBlobs(GetCachedBlobs),
+    CachedBlobs(CachedBlobs),
 }
 
 impl DecodedMessage {
@@ -649,12 +807,13 @@ impl DecodedMessage {
         match message_id {
             BeaconMessageId::Status => Err(alloy_rlp::Error::Custom("duplicate status message")),
             BeaconMessageId::NewBlockHashes => decode_exact(payload).map(Self::NewBlockHashes),
-            BeaconMessageId::NewBlock => {
-                decode_exact(payload).map(|packet| Self::NewBlock(Box::new(packet)))
-            }
+            BeaconMessageId::NewBlock => NewBlockPacket::decode_for_version(version, payload)
+                .map(|p| Self::NewBlock(Box::new(p))),
             BeaconMessageId::NewBlobsRoot => decode_exact(payload).map(Self::NewBlobsRoot),
             BeaconMessageId::GetTransactions => decode_exact(payload).map(Self::GetTransactions),
             BeaconMessageId::Transactions => decode_exact(payload).map(Self::Transactions),
+            BeaconMessageId::GetCachedBlobs => decode_exact(payload).map(Self::GetCachedBlobs),
+            BeaconMessageId::CachedBlobs => decode_exact(payload).map(Self::CachedBlobs),
             BeaconMessageId::GetBlobs => decode_exact(payload).map(Self::GetBlobs),
             BeaconMessageId::Blobs => Blobs::decode(version, payload).map(Self::Blobs),
             BeaconMessageId::GetBatchBlobs => decode_exact(payload).map(Self::GetBatchBlobs),
@@ -676,7 +835,9 @@ mod tests {
     fn protocol_versions_reserve_geth_message_counts() {
         assert_eq!(BeaconVersion::V1.protocol().messages(), 8);
         assert_eq!(BeaconVersion::V2.protocol().messages(), 10);
+        assert_eq!(BeaconVersion::V3.protocol().messages(), 12);
         assert_eq!(BeaconVersion::V2.capability().name, "beacon");
+        assert_eq!(BeaconVersion::V3.capability().name, "beacon");
     }
 
     #[test]
@@ -699,6 +860,20 @@ mod tests {
 
         let decoded = BeaconStatusV2::decode(&mut &encoded[1..]).unwrap();
         assert_eq!(decoded, status);
+
+        let local = BeaconLocalStatus {
+            network_id: 47_763,
+            total_difficulty: U256::from(123_456),
+            head: B256::repeat_byte(0x11),
+            head_number: 61_728,
+            head_timestamp: 1_700_000_000,
+            genesis: B256::repeat_byte(0x22),
+            blob_sync: true,
+        };
+        let v3_wire = local.wire_status(BeaconVersion::V3, status.fork_id).encoded();
+        let decoded_v3 = BeaconStatus::decode(BeaconVersion::V3, &mut &v3_wire[1..]).unwrap();
+        assert_eq!(decoded_v3.protocol_version(), 3);
+        assert_eq!(decoded_v3.head_number(), Some(61_728));
     }
 
     #[test]
@@ -715,11 +890,123 @@ mod tests {
     }
 
     #[test]
-    fn beacon1_rejects_beacon2_messages() {
+    fn beacon1_and_beacon2_reject_higher_version_messages() {
         let error =
             DecodedMessage::decode(BeaconVersion::V1, BeaconMessageId::GetTransactions, &[])
                 .unwrap_err();
         assert!(error.to_string().contains("not supported"));
+
+        let error = DecodedMessage::decode(BeaconVersion::V2, BeaconMessageId::GetCachedBlobs, &[])
+            .unwrap_err();
+        assert!(error.to_string().contains("not supported"));
+
+        let error = DecodedMessage::decode(BeaconVersion::V2, BeaconMessageId::CachedBlobs, &[])
+            .unwrap_err();
+        assert!(error.to_string().contains("not supported"));
+    }
+
+    #[test]
+    fn new_block_packet_v3_encodes_nil_access_list_and_validates_bal_hash() {
+        let packet = NewBlockPacket { block: Block::default(), total_difficulty: U256::from(5) };
+        let v2_frame = packet.encoded(BeaconVersion::V2);
+        let v3_frame = packet.encoded(BeaconVersion::V3);
+        assert_ne!(v2_frame, v3_frame);
+        assert_eq!(
+            DecodedMessage::decode(BeaconVersion::V2, BeaconMessageId::NewBlock, &v2_frame[1..])
+                .unwrap(),
+            DecodedMessage::NewBlock(Box::new(packet.clone()))
+        );
+        assert_eq!(
+            DecodedMessage::decode(BeaconVersion::V3, BeaconMessageId::NewBlock, &v3_frame[1..])
+                .unwrap(),
+            DecodedMessage::NewBlock(Box::new(packet.clone()))
+        );
+
+        // V3 rejects non-empty BAL when block header has no block_access_list_hash.
+        let non_empty_bal = hex!("c101");
+        let mut bad_v3_payload = Vec::new();
+        let inner_len =
+            packet.block.length() + packet.total_difficulty.length() + non_empty_bal.len();
+        Header { list: true, payload_length: inner_len }.encode(&mut bad_v3_payload);
+        packet.block.encode(&mut bad_v3_payload);
+        packet.total_difficulty.encode(&mut bad_v3_payload);
+        bad_v3_payload.extend_from_slice(&non_empty_bal);
+        assert!(NewBlockPacket::decode_for_version(BeaconVersion::V3, &bad_v3_payload).is_err());
+
+        // V3 rejects empty BAL (0xc0) when block header declares block_access_list_hash, and
+        // accepts matching BAL bytes when hash matches.
+        let mut bal_block = Block::default();
+        bal_block.header.base_fee_per_gas = Some(1);
+        bal_block.header.withdrawals_root = Some(B256::ZERO);
+        bal_block.header.blob_gas_used = Some(0);
+        bal_block.header.excess_blob_gas = Some(0);
+        bal_block.header.parent_beacon_block_root = Some(B256::ZERO);
+        bal_block.header.requests_hash = Some(B256::ZERO);
+        bal_block.header.block_access_list_hash = Some(keccak256(non_empty_bal));
+        let bal_packet = NewBlockPacket { block: bal_block, total_difficulty: U256::from(5) };
+        let empty_v3 = bal_packet.encoded(BeaconVersion::V3);
+        assert!(NewBlockPacket::decode_for_version(BeaconVersion::V3, &empty_v3[1..]).is_err());
+
+        let mut matching_v3_payload = Vec::new();
+        let inner_len =
+            bal_packet.block.length() + bal_packet.total_difficulty.length() + non_empty_bal.len();
+        Header { list: true, payload_length: inner_len }.encode(&mut matching_v3_payload);
+        bal_packet.block.encode(&mut matching_v3_payload);
+        bal_packet.total_difficulty.encode(&mut matching_v3_payload);
+        matching_v3_payload.extend_from_slice(&non_empty_bal);
+        assert_eq!(
+            NewBlockPacket::decode_for_version(BeaconVersion::V3, &matching_v3_payload).unwrap(),
+            bal_packet
+        );
+    }
+
+    #[test]
+    fn get_cached_blobs_and_cached_blobs_match_geth_wire_layout() {
+        let req = cached_blobs_request(7, vec![B256::repeat_byte(0xaa)]);
+        let req_frame = encode_frame(BeaconMessageId::GetCachedBlobs, &req);
+        assert_eq!(req_frame[0], 0x0A);
+        assert_eq!(
+            DecodedMessage::decode(
+                BeaconVersion::V3,
+                BeaconMessageId::GetCachedBlobs,
+                &req_frame[1..],
+            )
+            .unwrap(),
+            DecodedMessage::GetCachedBlobs(req)
+        );
+
+        let bundle = CachedBlobsBundle {
+            commitments: vec![Bytes::from_static(&[0x11; 4])],
+            blobs: vec![Bytes::from_static(&[0x22; 4])],
+            proofs: vec![Bytes::from_static(&[0x33; 4])],
+        };
+        let resp = cached_blobs_response(7, bundle);
+        let resp_frame = encode_frame(BeaconMessageId::CachedBlobs, &resp);
+        assert_eq!(resp_frame[0], 0x0B);
+        // Verify [request_id, [commitments, blobs, proofs]] order against raw RLP:
+        // 07 (request_id) followed by bundle list [ [8411111111], [8422222222], [8433333333] ].
+        let mut expected_payload = Vec::new();
+        7u64.encode(&mut expected_payload);
+        let bundle_inner_len = vec![Bytes::from_static(&[0x11; 4])].length() +
+            vec![Bytes::from_static(&[0x22; 4])].length() +
+            vec![Bytes::from_static(&[0x33; 4])].length();
+        Header { list: true, payload_length: bundle_inner_len }.encode(&mut expected_payload);
+        vec![Bytes::from_static(&[0x11; 4])].encode(&mut expected_payload);
+        vec![Bytes::from_static(&[0x22; 4])].encode(&mut expected_payload);
+        vec![Bytes::from_static(&[0x33; 4])].encode(&mut expected_payload);
+        let mut expected_frame = vec![0x0B];
+        Header { list: true, payload_length: expected_payload.len() }.encode(&mut expected_frame);
+        expected_frame.extend_from_slice(&expected_payload);
+        assert_eq!(&resp_frame[..], &expected_frame[..]);
+        assert_eq!(
+            DecodedMessage::decode(
+                BeaconVersion::V3,
+                BeaconMessageId::CachedBlobs,
+                &resp_frame[1..]
+            )
+            .unwrap(),
+            DecodedMessage::CachedBlobs(resp)
+        );
     }
 
     #[test]
@@ -767,8 +1054,11 @@ mod tests {
         let beacon2_versioned =
             Blobs { request_id: 7, sidecars: vec![versioned.clone()] }.encoded(BeaconVersion::V2);
         assert_eq!(&beacon2_versioned[..], &hex!("05c707c5c401c0c0c0")[..]);
+        let beacon3_versioned =
+            Blobs { request_id: 7, sidecars: vec![versioned.clone()] }.encoded(BeaconVersion::V3);
+        assert_eq!(&beacon3_versioned[..], &beacon2_versioned[..]);
         assert_eq!(
-            Blobs::decode(BeaconVersion::V2, &beacon2_versioned[1..]).unwrap(),
+            Blobs::decode(BeaconVersion::V3, &beacon3_versioned[1..]).unwrap(),
             Blobs { request_id: 7, sidecars: vec![versioned] }
         );
     }
