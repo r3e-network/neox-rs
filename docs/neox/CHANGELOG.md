@@ -3,6 +3,24 @@
 Neo X release history for `neox-rs`, the Neo X execution and full-node client built on Reth. Reth's
 own version history is upstream; this file tracks the Neo X layer.
 
+## neox-v2.8.2 - 2026-12-12
+
+Reth base `0e9de4b95d` (2.8.1, unchanged), Neo X Geth oracle `3255f57de852` (`bane-main`,
+`0.7.1-dev`). Release notes: [`releases/neox-v2.8.2.md`](releases/neox-v2.8.2.md).
+
+- Synced MainNet (`eip170Block: 0`, `neoXPrepareRequestExtensionBlock: 8530000`) and TestNet T4
+  (`eip170Block: 0`, `neoXPrepareRequestExtensionBlock: 11388000`) genesis configs byte-identically
+  to Geth `3255f57de852`, and excluded `PrepareRequestExtension` from EIP-2124 `ForkId`/`ForkFilter`.
+- Aligned `DbftPrepareRequest` V1 wire encoding (`DbftPrepareRequestTransactions`), preserved
+  `block_index` on embedded `PrepareRequest` in `DbftRecoveryMessage`, and enforced fork-height
+  gating across `DbftProtocol` and `DbftRoundState`.
+- Implemented `BEACON/3` (`NewBlockPacket3`, `GetCachedBlobs`/`CachedBlobs`, registering `beacon/2,3`)
+  and panic-free V1 blob sidecar recovery with EIP-7594 KZG cell verification and bounded caches.
+- Added live dBFT consensus status observability (`neox_dbftStatus`, `neox.sync.dbft_round_*`
+  gauges), `eth_getBlobSidecars`/`eth_getBlobSidecarByTxHash`, policy-aware
+  `eth_maxPriorityFeePerGas`, unconditional Anti-MEV Envelope hash return in
+  `eth_sendRawTransaction`, and Anti-MEV/producer header parity fixes.
+
 ## neox-v2.8.1 - 2026-11-23
 
 Reth base `0e9de4b95d` (2.8.1, unchanged), Neo X Geth oracle `da96fc385d`. Release notes:
