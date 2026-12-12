@@ -1,0 +1,107 @@
+[package]
+name = "neox-sdk"
+version.workspace = true
+edition.workspace = true
+homepage.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Neo X JSON-RPC SDK and optional dBFT light client"
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "neox-light"
+path = "src/bin/light.rs"
+required-features = ["cli"]
+
+[[bench]]
+name = "history"
+harness = false
+required-features = ["light"]
+
+[dependencies]
+reth-chainspec = { workspace = true, features = ["std"], optional = true }
+reth-discv4 = { workspace = true, optional = true }
+reth-ecies = { workspace = true, optional = true }
+reth-eth-wire = { workspace = true, optional = true }
+reth-net-banlist = { workspace = true, optional = true }
+reth-network-peers = { workspace = true, features = ["secp256k1"], optional = true }
+reth-neox-chainspec = { workspace = true, features = ["std"] }
+reth-consensus = { workspace = true, features = ["std"], optional = true }
+reth-neox-consensus-engine = { workspace = true, features = ["std"], optional = true }
+reth-network-p2p = { workspace = true, optional = true }
+reth-primitives-traits = { workspace = true, features = ["std"], optional = true }
+reth-trie-common = { workspace = true, features = ["std", "eip1186"], optional = true }
+reth-fs-util = { workspace = true, optional = true }
+
+alloy-consensus = { workspace = true, features = ["serde"], optional = true }
+alloy-eips = { workspace = true, features = ["serde"] }
+alloy-primitives = { workspace = true, features = ["serde"] }
+alloy-rlp = { workspace = true, optional = true }
+alloy-rpc-types-eth = { workspace = true, features = ["serde"] }
+alloy-trie = { workspace = true, optional = true }
+
+clap = { workspace = true, features = ["derive"], optional = true }
+futures-util = { workspace = true, features = ["alloc"] }
+jsonrpsee = { workspace = true, features = ["http-client"] }
+rand_08 = { workspace = true, optional = true }
+rayon = { workspace = true, optional = true }
+secp256k1 = { workspace = true, features = ["rand"], optional = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true, optional = true }
+thiserror.workspace = true
+tokio = { workspace = true, features = ["rt"], optional = true }
+tokio-stream = { workspace = true, optional = true }
+
+[dev-dependencies]
+reth-neox-consensus.workspace = true
+reth-network-peers.workspace = true
+blst.workspace = true
+k256.workspace = true
+serde_json.workspace = true
+jsonrpsee = { workspace = true, features = ["server"] }
+tokio = { workspace = true, features = ["macros", "rt", "time", "test-util"] }
+tower = { workspace = true, features = ["util"] }
+tempfile.workspace = true
+
+[features]
+default = []
+signing = ["dep:alloy-consensus", "alloy-consensus/k256"]
+kzg = ["light", "alloy-eips/kzg"]
+p2p = ["light", "dep:reth-network-p2p", "tokio/time"]
+discovery = [
+    "p2p",
+    "dep:rand_08",
+    "dep:reth-chainspec",
+    "dep:reth-discv4",
+    "dep:reth-ecies",
+    "dep:reth-eth-wire",
+    "dep:reth-net-banlist",
+    "dep:reth-network-peers",
+    "dep:secp256k1",
+    "dep:tokio-stream",
+    "futures-util/sink",
+    "tokio/net",
+]
+light = [
+    "dep:alloy-consensus",
+    "dep:alloy-rlp",
+    "dep:alloy-trie",
+    "dep:rayon",
+    "dep:reth-consensus",
+    "dep:reth-neox-consensus-engine",
+    "dep:reth-primitives-traits",
+    "dep:reth-trie-common",
+    "dep:tokio",
+]
+cli = [
+    "light",
+    "dep:clap",
+    "dep:reth-fs-util",
+    "dep:serde_json",
+    "tokio/macros",
+    "tokio/time",
+]

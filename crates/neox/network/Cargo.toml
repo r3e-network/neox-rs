@@ -27,6 +27,7 @@ alloy-rlp.workspace = true
 # async
 futures.workspace = true
 tokio.workspace = true
+tokio-util.workspace = true
 
 # misc
 serde = { workspace = true, features = ["derive"] }

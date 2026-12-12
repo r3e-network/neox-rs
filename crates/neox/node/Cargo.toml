@@ -61,6 +61,8 @@ zeroize.workspace = true
 
 [dev-dependencies]
 aes-gcm.workspace = true
+neox-sdk = { workspace = true, features = ["discovery"] }
+reth-network = { workspace = true, features = ["test-utils"] }
 reth-provider = { workspace = true, features = ["test-utils"] }
 reth-transaction-pool = { workspace = true, features = ["test-utils"] }
 sha3.workspace = true

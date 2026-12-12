@@ -9,10 +9,13 @@ use crate::{
 };
 use alloy_consensus::Header;
 use alloy_eips::{
-    eip4844::{env_settings::EnvKzgSettings, kzg_to_versioned_hash, Blob, Bytes48, BYTES_PER_BLOB},
+    eip4844::{
+        env_settings::EnvKzgSettings, kzg_to_versioned_hash, Blob, BlobTransactionValidationError,
+        Bytes48, BYTES_PER_BLOB,
+    },
     eip7594::{BlobTransactionSidecarEip7594, CELLS_PER_EXT_BLOB},
 };
-use alloy_primitives::{keccak256, Address, B256, B512, U256};
+use alloy_primitives::{keccak256, map::B256Map, Address, B256, B512, U256};
 use reth_chainspec::EthereumHardforks;
 use reth_consensus::{Consensus, FullConsensus};
 use reth_ethereum_primitives::{
@@ -55,6 +58,20 @@ pub struct CachedBlobEntry {
     pub cell_proofs: Vec<Bytes48>,
 }
 
+impl CachedBlobEntry {
+    pub(crate) fn from_sidecar(
+        sidecar: &BlobTransactionSidecarEip7594,
+        index: usize,
+    ) -> Option<Self> {
+        let commitment = *sidecar.commitments.get(index)?;
+        let blob = sidecar.blobs.get(index)?;
+        let proofs = sidecar.cell_proofs.as_chunks::<CELLS_PER_EXT_BLOB>().0.get(index)?;
+        let mut boxed = Box::new(Blob::ZERO);
+        boxed.0.copy_from_slice(&blob.0);
+        Some(Self { commitment, blob: boxed, cell_proofs: proofs.to_vec() })
+    }
+}
+
 /// Validates a `beacon/3` `CachedBlobsBundle` (byte lengths, expected versioned hashes, and
 /// EIP-7594 KZG cell proofs) and returns verified entries keyed by versioned hash.
 pub fn validate_cached_blobs_bundle(
@@ -79,11 +96,13 @@ pub fn validate_cached_blobs_bundle(
         return Ok(Vec::new());
     }
 
-    let mut commitments = Vec::with_capacity(blob_count);
-    let mut blobs = vec![Blob::ZERO; blob_count];
-    let mut cell_proofs = Vec::with_capacity(bundle.proofs.len());
-    let mut hashes = Vec::with_capacity(blob_count);
-    let mut seen = HashSet::with_capacity(blob_count);
+    // Each requested hash can contribute at most one entry, regardless of the wire counts.
+    let capacity = blob_count.min(expected_hashes.len());
+    let mut commitments = Vec::with_capacity(capacity);
+    let mut blobs = Vec::with_capacity(capacity);
+    let mut cell_proofs = Vec::with_capacity(capacity * CELLS_PER_EXT_BLOB);
+    let mut hashes = Vec::with_capacity(capacity);
+    let mut seen = HashSet::with_capacity(capacity);
 
     for index in 0..blob_count {
         let commitment_bytes: &[u8; 48] =
@@ -115,7 +134,7 @@ pub fn validate_cached_blobs_bundle(
                     ),
                 }
             })?;
-        blobs[index].0.copy_from_slice(blob_bytes);
+        blobs.push(Blob::from(*blob_bytes));
 
         commitments.push(commitment);
         hashes.push(versioned_hash);
@@ -131,26 +150,18 @@ pub fn validate_cached_blobs_bundle(
         }
     }
 
-    BlobTransactionSidecarEip7594::new(blobs.clone(), commitments.clone(), cell_proofs.clone())
-        .validate(&hashes, EnvKzgSettings::Default.get())
-        .map_err(|error| DbftProposalError::InvalidSidecar {
-            transaction_index: 0,
-            error: error.to_string(),
-        })?;
+    let sidecar = BlobTransactionSidecarEip7594::new(blobs, commitments, cell_proofs);
+    sidecar.validate(&hashes, EnvKzgSettings::Default.get()).map_err(|error| {
+        DbftProposalError::InvalidSidecar { transaction_index: 0, error: error.to_string() }
+    })?;
 
-    let entries = (0..blob_count)
-        .map(|index| {
-            let mut blob = Box::new(Blob::ZERO);
-            blob.0.copy_from_slice(&blobs[index].0);
-            let offset = index * CELLS_PER_EXT_BLOB;
-            (
-                hashes[index],
-                CachedBlobEntry {
-                    commitment: commitments[index],
-                    blob,
-                    cell_proofs: cell_proofs[offset..offset + CELLS_PER_EXT_BLOB].to_vec(),
-                },
-            )
+    let entries = hashes
+        .into_iter()
+        .enumerate()
+        .map(|(index, hash)| {
+            let entry = CachedBlobEntry::from_sidecar(&sidecar, index)
+                .expect("bundle dimensions checked before KZG verification");
+            (hash, entry)
         })
         .collect();
     Ok(entries)
@@ -206,6 +217,7 @@ struct ProposalKey {
 enum ActiveRequestKind {
     Transactions,
     CachedBlobs,
+    ValidatingBlobs,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -225,6 +237,19 @@ enum PendingProposalTx {
 }
 
 impl PendingProposalTx {
+    fn from_pooled(transaction: PooledTransactionVariant) -> Self {
+        match transaction {
+            PooledTransactionVariant::Eip4844(blob) => {
+                let (pooled, signature, hash) = blob.into_parts();
+                let (tx, sidecar) = pooled.into_parts();
+                // The transaction hash excludes the sidecar.
+                let signed = alloy_consensus::Signed::new_unchecked(tx, signature, hash);
+                Self::BlobReady { tx: TransactionSigned::Eip4844(signed), sidecar: sidecar.into() }
+            }
+            plain => Self::Plain(plain.into()),
+        }
+    }
+
     const fn is_ready(&self) -> bool {
         matches!(self, Self::Plain(_) | Self::BlobReady { .. })
     }
@@ -236,7 +261,7 @@ struct PendingProposalTransactions {
     proposal_hash: B256,
     request: DbftPrepareRequest,
     slots: Vec<PendingProposalTx>,
-    resolved_blobs: HashMap<B256, CachedBlobEntry>,
+    resolved_blobs: B256Map<CachedBlobEntry>,
     candidates: Vec<(B512, BeaconVersion)>,
     attempted: HashSet<B512>,
     active: Option<ActiveTransactionRequest>,
@@ -297,7 +322,7 @@ impl ProposalTransactionSync {
         mut local: impl FnMut(B256) -> Option<PooledTransactionVariant>,
         mut local_blob: impl FnMut(B256) -> Option<CachedBlobEntry>,
     ) -> Result<ProposalTransactionAction, DbftProposalError> {
-        let mut resolved_blobs = HashMap::new();
+        let mut resolved_blobs = B256Map::default();
         let mut slots = match &request.transactions {
             DbftPrepareRequestTransactions::Transactions(full_transactions) => {
                 validate_proposal_transactions(full_transactions)?;
@@ -311,15 +336,11 @@ impl ProposalTransactionSync {
                                 error: "blob transaction has no versioned hashes".to_string(),
                             });
                         }
-                        if let Some(PooledTransactionVariant::Eip4844(pooled_blob)) =
+                        if let Some(pooled @ PooledTransactionVariant::Eip4844(_)) =
                             local(*transaction.tx_hash())
                                 .filter(|pooled| pooled.tx_hash() == transaction.tx_hash())
                         {
-                            let sidecar = BeaconBlobSidecar::from(pooled_blob.tx().sidecar.clone());
-                            slots.push(PendingProposalTx::BlobReady {
-                                tx: pooled_blob.into(),
-                                sidecar,
-                            });
+                            slots.push(PendingProposalTx::from_pooled(pooled));
                             continue;
                         }
                         for vhash in &versioned_hashes {
@@ -345,11 +366,7 @@ impl ProposalTransactionSync {
                     .iter()
                     .map(|hash| {
                         match local(*hash).filter(|transaction| transaction.tx_hash() == hash) {
-                            Some(PooledTransactionVariant::Eip4844(blob)) => {
-                                let sidecar = BeaconBlobSidecar::from(blob.tx().sidecar.clone());
-                                PendingProposalTx::BlobReady { tx: blob.into(), sidecar }
-                            }
-                            Some(plain) => PendingProposalTx::Plain(plain.into()),
+                            Some(transaction) => PendingProposalTx::from_pooled(transaction),
                             None => PendingProposalTx::MissingByHash(*hash),
                         }
                     })
@@ -394,7 +411,7 @@ impl ProposalTransactionSync {
             .ok_or(DbftProposalError::UnknownTransactionResponse(request_id))?;
         let pending = self.pending.get(&key).expect("correlated proposal must remain pending");
         let active = pending.active.expect("correlated request must be active");
-        if active.kind != ActiveRequestKind::CachedBlobs {
+        if active.kind == ActiveRequestKind::Transactions {
             return Err(DbftProposalError::UnknownTransactionResponse(request_id));
         }
         if active.peer_id != peer_id {
@@ -409,6 +426,73 @@ impl ProposalTransactionSync {
             .collect())
     }
 
+    /// Only the first correlated response should start a KZG job for this request.
+    pub(crate) fn start_blob_validation(
+        &mut self,
+        peer_id: B512,
+        request_id: u64,
+    ) -> Result<HashSet<B256>, DbftProposalError> {
+        let expected = self.active_cached_blobs_request(peer_id, request_id)?;
+        let key = self.requests[&request_id];
+        let active = self
+            .pending
+            .get_mut(&key)
+            .and_then(|p| p.active.as_mut())
+            .expect("request checked above");
+        if active.kind == ActiveRequestKind::ValidatingBlobs {
+            return Err(DbftProposalError::UnknownTransactionResponse(request_id));
+        }
+        active.kind = ActiveRequestKind::ValidatingBlobs;
+        Ok(expected)
+    }
+
+    pub(crate) fn is_active_request(&self, action: &ProposalTransactionAction) -> bool {
+        match action {
+            ProposalTransactionAction::Request { request, .. } => {
+                self.requests.contains_key(&request.request_id)
+            }
+            ProposalTransactionAction::RequestBlobs { request, .. } => {
+                self.requests.contains_key(&request.request_id)
+            }
+            ProposalTransactionAction::Ready { .. } | ProposalTransactionAction::Waiting { .. } => {
+                false
+            }
+        }
+    }
+
+    pub(crate) fn missing_blobs(&self, view: u8, proposal_hash: B256) -> Vec<B256> {
+        self.pending.get(&ProposalKey { view, proposal_hash }).map_or_else(Vec::new, |pending| {
+            missing_blob_versioned_hashes(&pending.slots, &pending.resolved_blobs)
+        })
+    }
+
+    /// Reconcile a pool lookup with peer progress since the lookup began.
+    pub(crate) fn supply_local_blobs(
+        &mut self,
+        view: u8,
+        proposal_hash: B256,
+        entries: Vec<(B256, CachedBlobEntry)>,
+    ) -> Option<ProposalTransactionAction> {
+        let key = ProposalKey { view, proposal_hash };
+        let pending = self.pending.get_mut(&key)?;
+        let missing = missing_blob_versioned_hashes(&pending.slots, &pending.resolved_blobs);
+        let before = pending.resolved_blobs.len();
+        pending
+            .resolved_blobs
+            .extend(entries.into_iter().filter(|(hash, _)| missing.contains(hash)));
+        if pending.resolved_blobs.len() == before {
+            return None;
+        }
+        // The original request covered a different set. Retire its ID before asking for the
+        // remainder so a late response cannot be mistaken for the new request.
+        if let Some(active) = pending.active.take() {
+            self.requests.remove(&active.request_id);
+            pending.attempted.remove(&active.peer_id);
+        }
+        promote_blob_slots(&mut pending.slots, &pending.resolved_blobs);
+        Some(self.next_action(key, true))
+    }
+
     /// Applies one correlated `beacon/3` `CachedBlobs` result after KZG validation.
     pub fn supply_cached_blobs(
         &mut self,
@@ -416,44 +500,29 @@ impl ProposalTransactionSync {
         request_id: u64,
         entries: Vec<(B256, CachedBlobEntry)>,
     ) -> Result<ProposalTransactionAction, DbftProposalError> {
-        let key = *self
-            .requests
-            .get(&request_id)
-            .ok_or(DbftProposalError::UnknownTransactionResponse(request_id))?;
-        let pending = self.pending.get(&key).expect("correlated proposal must remain pending");
-        let active = pending.active.expect("correlated request must be active");
-        if active.kind != ActiveRequestKind::CachedBlobs {
-            return Err(DbftProposalError::UnknownTransactionResponse(request_id));
-        }
-        if active.peer_id != peer_id {
-            return Err(DbftProposalError::WrongTransactionPeer {
-                request_id,
-                expected: active.peer_id,
-                actual: peer_id,
-            });
-        }
+        let expected = self.active_cached_blobs_request(peer_id, request_id)?;
         if entries.is_empty() {
             return Err(DbftProposalError::EmptyCachedBlobsResponse(request_id));
         }
 
-        let expected: HashSet<B256> =
-            missing_blob_versioned_hashes(&pending.slots, &pending.resolved_blobs)
-                .into_iter()
-                .collect();
+        let mut seen = HashSet::new();
         for (hash, _) in &entries {
             if !expected.contains(hash) {
                 return Err(DbftProposalError::UnexpectedCachedBlob(*hash));
             }
+            if !seen.insert(*hash) {
+                return Err(DbftProposalError::DuplicateCachedBlob(*hash));
+            }
         }
 
-        self.requests.remove(&request_id);
+        let key = self.requests.remove(&request_id).expect("request checked above");
         let pending = self.pending.get_mut(&key).expect("correlated proposal checked above");
         pending.active = None;
         for (hash, entry) in entries {
             pending.resolved_blobs.insert(hash, entry);
         }
         promote_blob_slots(&mut pending.slots, &pending.resolved_blobs);
-        Ok(self.next_action(key, false))
+        Ok(self.next_action(key, true))
     }
 
     /// Applies one correlated beacon/2 or beacon/3 transaction response and either completes or
@@ -517,15 +586,9 @@ impl ProposalTransactionSync {
         let pending = self.pending.get_mut(&key).expect("correlated proposal checked above");
         pending.active = None;
         for (index, transaction) in updates {
-            pending.slots[index] = match transaction {
-                PooledTransactionVariant::Eip4844(blob) => {
-                    let sidecar = BeaconBlobSidecar::from(blob.tx().sidecar.clone());
-                    PendingProposalTx::BlobReady { tx: blob.into(), sidecar }
-                }
-                plain => PendingProposalTx::Plain(plain.into()),
-            };
+            pending.slots[index] = PendingProposalTx::from_pooled(transaction);
         }
-        Ok(self.next_action(key, false))
+        Ok(self.next_action(key, true))
     }
 
     /// Adds another authenticated relay source for an already pending proposal (defaulting to
@@ -671,10 +734,15 @@ impl ProposalTransactionSync {
         &mut self,
         pending: PendingProposalTransactions,
     ) -> Result<ProposalTransactionAction, DbftProposalError> {
+        let key = ProposalKey { view: pending.view, proposal_hash: pending.proposal_hash };
+        if let Some(previous) = self.pending.remove(&key) &&
+            let Some(active) = previous.active
+        {
+            self.requests.remove(&active.request_id);
+        }
         if pending.slots.iter().all(PendingProposalTx::is_ready) {
             return Ok(build_ready_action(pending));
         }
-        let key = ProposalKey { view: pending.view, proposal_hash: pending.proposal_hash };
         self.pending.insert(key, pending);
         Ok(self.next_action(key, false))
     }
@@ -791,7 +859,7 @@ impl ProposalTransactionSync {
 
 fn missing_blob_versioned_hashes(
     slots: &[PendingProposalTx],
-    resolved_blobs: &HashMap<B256, CachedBlobEntry>,
+    resolved_blobs: &B256Map<CachedBlobEntry>,
 ) -> Vec<B256> {
     let mut seen = HashSet::new();
     let mut missing = Vec::new();
@@ -807,10 +875,7 @@ fn missing_blob_versioned_hashes(
     missing
 }
 
-fn promote_blob_slots(
-    slots: &mut [PendingProposalTx],
-    resolved_blobs: &HashMap<B256, CachedBlobEntry>,
-) {
+fn promote_blob_slots(slots: &mut [PendingProposalTx], resolved_blobs: &B256Map<CachedBlobEntry>) {
     for slot in slots {
         let PendingProposalTx::BlobPending { tx, versioned_hashes } = slot else {
             continue;
@@ -1050,10 +1115,11 @@ where
         post_storage(&execution, state_provider.as_ref(), KEY_MANAGEMENT_PROXY_ADDRESS, key)
             .map_err(DkgStateError::Provider)
     });
-    let expected_next_consensus = next_dkg.as_ref().map_or_else(
-        || if next_anti_mev { B256::ZERO } else { fallback_next_consensus },
-        |dkg| keccak256(dkg.current.global_public_key),
-    );
+    let expected_next_consensus = match &next_dkg {
+        Some(dkg) => keccak256(dkg.current.global_public_key),
+        None if next_anti_mev => B256::ZERO,
+        None => fallback_next_consensus,
+    };
     if recovered.mix_hash != expected_next_consensus {
         return Err(DbftProposalError::NextConsensus {
             expected: expected_next_consensus,
@@ -1227,14 +1293,23 @@ fn validate_proposal_sidecars(
     }
     for (transaction_index, (hashes, sidecar)) in blob_hashes.into_iter().zip(sidecars).enumerate()
     {
-        sidecar.clone().into_variant().validate(hashes, EnvKzgSettings::Default.get()).map_err(
-            |error| DbftProposalError::InvalidSidecar {
-                transaction_index,
-                error: error.to_string(),
-            },
-        )?;
+        validate_sidecar(sidecar, hashes).map_err(|error| DbftProposalError::InvalidSidecar {
+            transaction_index,
+            error: error.to_string(),
+        })?;
     }
     Ok(())
+}
+
+pub(crate) fn validate_sidecar(
+    sidecar: &BeaconBlobSidecar,
+    hashes: &[B256],
+) -> Result<(), BlobTransactionValidationError> {
+    let settings = EnvKzgSettings::Default.get();
+    match sidecar {
+        BeaconBlobSidecar::Eip4844(sidecar) => sidecar.validate(hashes, settings),
+        BeaconBlobSidecar::Eip7594(sidecar) => sidecar.validate(hashes, settings),
+    }
 }
 
 fn post_storage(
@@ -1682,6 +1757,43 @@ mod tests {
         );
         assert_eq!(sync.pending_count(), 0);
         assert!(!sync.is_waiting_for(3, B256::repeat_byte(0x55)));
+    }
+
+    #[test]
+    fn partial_transaction_replies_continue_and_restarting_retires_the_old_request() {
+        let first = transaction(1);
+        let second = transaction(2);
+        let hashes = vec![*first.tx_hash(), *second.tx_hash()];
+        let proposal = DbftPrepareRequest {
+            sealing_proposal: Header::default(),
+            transactions: DbftPrepareRequestTransactions::Hashes(hashes.clone()),
+            parent_seal_hash_v0: None,
+            parent_extra: None,
+        };
+        let peer = B512::repeat_byte(1);
+        let mut sync = ProposalTransactionSync::default();
+        let initial = sync.begin(peer, 0, B256::ZERO, proposal.clone(), |_| None).unwrap();
+        assert!(sync.is_active_request(&initial));
+        let ProposalTransactionAction::Request { request, .. } = initial else {
+            panic!("expected a V0 transaction request")
+        };
+        let partial = transactions_response(request.request_id, vec![pooled(second.clone())]);
+        let ProposalTransactionAction::Request { request, .. } =
+            sync.supply(peer, partial).unwrap()
+        else {
+            panic!("expected the same peer to be asked for the remaining transaction")
+        };
+        assert_eq!(request.message.0, [hashes[0]]);
+        let ready = sync
+            .begin(peer, 0, B256::ZERO, proposal, |hash| {
+                Some(pooled(if hash == hashes[0] { first.clone() } else { second.clone() }))
+            })
+            .unwrap();
+        assert!(matches!(ready, ProposalTransactionAction::Ready { .. }));
+        assert_eq!(sync.pending_count(), 0);
+        let late = transactions_response(request.request_id, vec![pooled(first)]);
+        assert!(matches!(sync.supply(peer, late),
+            Err(DbftProposalError::UnknownTransactionResponse(id)) if id == request.request_id));
     }
 
     #[test]

@@ -6388,6 +6388,7 @@ dependencies = [
  "futures",
  "jsonrpsee",
  "k256",
+ "neox-sdk",
  "reth-chain-state",
  "reth-chainspec",
  "reth-cli",
@@ -6408,6 +6409,47 @@ dependencies = [
  "tokio",
  "tracing",
  "zeroize",
+]
+
+[[package]]
+name = "neox-sdk"
+version = "2.8.1"
+dependencies = [
+ "alloy-consensus",
+ "alloy-eips",
+ "alloy-primitives",
+ "alloy-rlp",
+ "alloy-rpc-types-eth",
+ "alloy-trie",
+ "blst",
+ "clap",
+ "futures-util",
+ "jsonrpsee",
+ "k256",
+ "rand 0.8.8",
+ "rayon",
+ "reth-chainspec",
+ "reth-consensus",
+ "reth-discv4",
+ "reth-ecies",
+ "reth-eth-wire",
+ "reth-fs-util",
+ "reth-neox-chainspec",
+ "reth-neox-consensus",
+ "reth-neox-consensus-engine",
+ "reth-net-banlist",
+ "reth-network-p2p",
+ "reth-network-peers",
+ "reth-primitives-traits",
+ "reth-trie-common",
+ "secp256k1 0.30.0",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-stream",
+ "tower",
 ]
 
 [[package]]
@@ -9516,6 +9558,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-util",
  "tracing",
 ]
 
@@ -9535,6 +9578,7 @@ dependencies = [
  "k256",
  "libc",
  "metrics",
+ "neox-sdk",
  "reth-chain-state",
  "reth-chainspec",
  "reth-consensus",

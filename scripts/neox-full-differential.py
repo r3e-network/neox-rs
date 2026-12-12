@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
+import math
 import pathlib
 import sys
 import time
@@ -30,16 +31,27 @@ class FullDifferentialFailure(RuntimeError):
 
 
 def quantity(value: object, context: str) -> int:
-    if not isinstance(value, str) or not value.startswith("0x"):
-        raise FullDifferentialFailure(f"{context}: expected hex quantity, got {value!r}")
     try:
-        return int(value, 16)
-    except ValueError as error:
-        raise FullDifferentialFailure(f"{context}: invalid quantity {value!r}") from error
+        return DIFF.quantity(value)
+    except DIFF.RpcFailure as error:
+        raise FullDifferentialFailure(f"{context}: {error}") from error
+
+
+class Mismatches:
+    """Keep the report bounded even when a long scan finds repeated disagreements."""
+
+    def __init__(self) -> None:
+        self.total = 0
+        self.examples: list[dict[str, object]] = []
+
+    def append(self, item: dict[str, object]) -> None:
+        self.total += 1
+        if len(self.examples) < 64:
+            self.examples.append(item)
 
 
 def compare(
-    mismatches: list[dict[str, object]],
+    mismatches: Mismatches,
     category: str,
     key: str,
     expected: object,
@@ -59,7 +71,7 @@ def compare(
 
 
 def compare_object(
-    mismatches: list[dict[str, object]],
+    mismatches: Mismatches,
     category: str,
     identifier: str,
     expected: object,
@@ -103,6 +115,10 @@ def main() -> int:
         parser.error("--progress-every cannot be negative")
 
     urls = [args.local, *args.reference]
+    if len({url.rstrip("/") for url in urls}) != len(urls):
+        parser.error("each RPC endpoint must be distinct")
+    if not math.isfinite(args.timeout) or args.timeout <= 0:
+        parser.error("--timeout must be positive and finite")
     labels = ["local", *[f"reference_{index}" for index in range(1, len(args.reference) + 1)]]
     clients = [DIFF.RpcClient(url, args.timeout) for url in urls]
 
@@ -120,6 +136,8 @@ def main() -> int:
     try:
         heads = [quantity(call(index, "eth_blockNumber"), f"{labels[index]} eth_blockNumber") for index in range(len(clients))]
         target = min(heads) if args.to_height is None else args.to_height
+        if target < args.from_height:
+            raise FullDifferentialFailure("no common blocks in the requested range")
         if any(head < target for head in heads):
             raise FullDifferentialFailure(
                 f"requested height {target} is above an endpoint head: {dict(zip(labels, heads))}"
@@ -132,96 +150,81 @@ def main() -> int:
                     f"chain id mismatch: {labels[0]}={chain_ids[0]!r}, {labels[index]}={chain_id!r}"
                 )
 
-        mismatches: list[dict[str, object]] = []
+        mismatches = Mismatches()
         block_count = 0
         transaction_count = 0
         receipt_comparisons = 0
         status_counts: dict[str, int] = {}
-        receipt_cache: dict[tuple[int, str], object] = {}
+        previous_hashes: list[str | None] = [None] * len(clients)
 
         for height in range(args.from_height, target + 1):
             tag = hex(height)
-            blocks = [call(index, "eth_getBlockByNumber", [tag, False]) for index in range(len(clients))]
-            reference_block = blocks[0]
-            if not isinstance(reference_block, dict):
-                raise FullDifferentialFailure(f"{labels[0]} block {height} is unavailable")
-            reference_hashes = reference_block.get("transactions")
-            if not isinstance(reference_hashes, list):
-                raise FullDifferentialFailure(f"{labels[0]} block {height} has no transaction list")
-
+            blocks = [
+                call(index, "eth_getBlockByNumber", [tag, False]) for index in range(len(clients))
+            ]
+            hashes = []
             for index, block in enumerate(blocks):
-                compare_object(
-                    mismatches,
-                    "block",
-                    str(height),
-                    reference_block,
-                    block,
-                    DIFF.BLOCK_FIELDS,
-                    labels[index],
-                )
-                if isinstance(block, dict):
-                    compare(mismatches, "transaction_hashes", str(height), reference_hashes, block.get("transactions"), labels[index])
+                DIFF.validate_block(block, height, labels[index])
+                parent = previous_hashes[index]
+                if parent is not None and block["parentHash"] != parent:
+                    raise FullDifferentialFailure(f"{labels[index]}: broken parent at {height}")
+                previous_hashes[index] = block["hash"]
+                tx_hashes = DIFF.block_transaction_hashes(block, sys.maxsize)
+                hashes.append(tx_hashes)
+                if index:
+                    compare_object(
+                        mismatches, "block", tag, blocks[0], block, DIFF.BLOCK_FIELDS, labels[index]
+                    )
+                    compare(
+                        mismatches, "transaction_hashes", tag, hashes[0], tx_hashes, labels[index]
+                    )
                 count = call(index, "eth_getBlockTransactionCountByNumber", [tag])
-                compare(mismatches, "transaction_count", str(height), hex(len(reference_hashes)), count, labels[index])
+                compare(
+                    mismatches, "transaction_count", tag, hex(len(tx_hashes)), count, labels[index]
+                )
 
-            if reference_hashes:
-                full_blocks = [call(index, "eth_getBlockByNumber", [tag, True]) for index in range(len(clients))]
-                reference_full = full_blocks[0]
-                if not isinstance(reference_full, dict) or not isinstance(reference_full.get("transactions"), list):
-                    raise FullDifferentialFailure(f"{labels[0]} full block {height} is unavailable")
-                reference_txs = reference_full["transactions"]
-                if len(reference_txs) != len(reference_hashes):
-                    raise FullDifferentialFailure(f"{labels[0]} block {height} transaction payload/count mismatch")
-                transaction_count += len(reference_txs)
+            if hashes[0] and all(items == hashes[0] for items in hashes[1:]):
+                transactions = []
+                for index, block in enumerate(blocks):
+                    full = call(index, "eth_getBlockByNumber", [tag, True])
+                    DIFF.validate_block(full, height, labels[index])
+                    txs = full.get("transactions")
+                    if (
+                        full["hash"] != block["hash"]
+                        or not isinstance(txs, list)
+                        or len(txs) != len(hashes[index])
+                    ):
+                        raise FullDifferentialFailure(f"{labels[index]}: inconsistent full block {height}")
+                    transactions.append(txs)
 
-                # The local endpoint is the comparison baseline.  Query its receipts once for
-                # status accounting, then compare the full payload only against references.
-                for tx in reference_txs:
-                    tx_hash = tx.get("hash") if isinstance(tx, dict) else None
-                    if not isinstance(tx_hash, str):
-                        raise FullDifferentialFailure(f"{height}: transaction hash is missing")
-                    cache_key = (0, tx_hash)
-                    if cache_key not in receipt_cache:
-                        receipt_cache[cache_key] = call(0, "eth_getTransactionReceipt", [tx_hash])
-                    local_receipt = receipt_cache[cache_key]
-                    if isinstance(local_receipt, dict):
-                        status = local_receipt.get("status")
-                        if isinstance(status, str):
-                            status_counts[status] = status_counts.get(status, 0) + 1
-
-                for index, full_block in enumerate(full_blocks[1:], 1):
-                    txs = full_block.get("transactions") if isinstance(full_block, dict) else None
-                    if not isinstance(txs, list):
-                        compare(mismatches, "transactions", str(height), reference_txs, txs, labels[index])
-                        continue
-                    compare(mismatches, "transaction_count", str(height), len(reference_txs), len(txs), labels[index])
-                    for tx_index, (reference_tx, tx) in enumerate(zip(reference_txs, txs)):
-                        tx_hash = reference_tx.get("hash") if isinstance(reference_tx, dict) else str(tx_index)
-                        identifier = f"{height}:{tx_hash}"
-                        compare_object(
-                            mismatches,
-                            "transaction",
-                            identifier,
-                            reference_tx,
-                            tx,
-                            DIFF.TRANSACTION_FIELDS,
-                            labels[index],
+                # Process a single transaction across all endpoints before fetching the next.
+                # This keeps only one local receipt alive for the comparison.
+                for offset, tx_hash in enumerate(hashes[0]):
+                    identifier = f"{height}:{tx_hash}"
+                    for index, block in enumerate(blocks):
+                        tx = DIFF.validate_execution_object(
+                            transactions[index][offset], "eth_getTransactionByHash", tx_hash, block, offset
                         )
-                        if not isinstance(tx_hash, str):
-                            raise FullDifferentialFailure(f"{identifier}: transaction hash is missing")
-                        cache_key = (0, tx_hash)
-                        if cache_key not in receipt_cache:
-                            receipt_cache[cache_key] = call(0, "eth_getTransactionReceipt", [tx_hash])
-                        reference_receipt = receipt_cache[cache_key]
-                        receipt = call(index, "eth_getTransactionReceipt", [tx_hash])
+                        receipt = DIFF.validate_execution_object(
+                            call(index, "eth_getTransactionReceipt", [tx_hash]),
+                            "eth_getTransactionReceipt",
+                            tx_hash,
+                            block,
+                            offset,
+                        )
+                        if index == 0:
+                            local_tx, local_receipt = tx, receipt
+                            status = receipt["status"]
+                            status_counts[status] = status_counts.get(status, 0) + 1
+                            transaction_count += 1
+                            continue
                         compare_object(
-                            mismatches,
-                            "receipt",
-                            identifier,
-                            reference_receipt,
-                            receipt,
-                            DIFF.RECEIPT_FIELDS,
-                            labels[index],
+                            mismatches, "transaction", identifier, local_tx, tx,
+                            DIFF.TRANSACTION_FIELDS, labels[index],
+                        )
+                        compare_object(
+                            mismatches, "receipt", identifier, local_receipt, receipt,
+                            DIFF.RECEIPT_FIELDS, labels[index],
                         )
                         receipt_comparisons += 1
 
@@ -234,18 +237,18 @@ def main() -> int:
                             "target": target,
                             "blocks_checked": block_count,
                             "transactions_checked": transaction_count,
-                            "mismatches": len(mismatches),
+                            "mismatches": mismatches.total,
                         }
                     ),
                     flush=True,
                 )
 
-    except FullDifferentialFailure as error:
+    except (FullDifferentialFailure, DIFF.RpcFailure) as error:
         print(json.dumps({"status": "error", "error": str(error)}, indent=2))
         return 2
 
     report: dict[str, Any] = {
-        "status": "ok" if not mismatches else "mismatch",
+        "status": "ok" if not mismatches.total else "mismatch",
         "endpoints": dict(zip(labels, urls)),
         "heads": dict(zip(labels, heads)),
         "chain_id": chain_ids[0],
@@ -255,11 +258,11 @@ def main() -> int:
         "transactions_checked": transaction_count,
         "receipt_comparisons": receipt_comparisons,
         "receipt_status_counts": status_counts,
-        "mismatch_count": len(mismatches),
-        "mismatches": mismatches[:64],
+        "mismatch_count": mismatches.total,
+        "mismatches": mismatches.examples,
     }
     print(json.dumps(report, indent=2, sort_keys=True))
-    return 0 if not mismatches else 1
+    return 0 if not mismatches.total else 1
 
 
 if __name__ == "__main__":

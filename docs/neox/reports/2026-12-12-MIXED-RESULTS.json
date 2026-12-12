@@ -1,0 +1,221 @@
+{
+  "sha256": {
+    "genesis_short_epoch_v2.json": "ac9381428879a1e5b8e6c51e202c21625fb91cda46fb6e730331405ffd70970d",
+    "neox-rs": "f7b49df72f7f63f1f5e77b8f9f0c0c9957864892675fffcd990b1f273ff5935c",
+    "neox-light": "6f484718ac8dc49b26bdb561a66bfd67b227f4959df83cd73cf8a3705898ea61",
+    "neox-mixed-dkg-e2e.py": "fd40a755fb9cf111e9186d5ca4ad58617b884bf5b3b43a80c8359817300aa47c",
+    "neox-full-differential.py": "91991b63905f97008442a6ce4b7e85230b476d2bce314b8246a89f0b2d29c6df"
+  },
+  "epoch_gate": {
+    "status": "ok",
+    "clients": 7,
+    "geth_validators": 6,
+    "chain_id": 2312251829,
+    "initial_height": 2404,
+    "initial_common_block_hash": "0xd8f78c8ca04c8529e27f4864637d8d69ee03db9dacd89e6c92d70b84ebc70db4",
+    "final_height": 3805,
+    "initial_round": 1,
+    "final_round": 2,
+    "initial_aggregate_commitment_sha256": "75838402d5ef8c5d5d042ef9a6b6ce9baad10392cfdd545e3a4ce303e51cfad0",
+    "initial_dkg_replacements": 0.0,
+    "final_dkg_replacements": 0.0,
+    "initial_dbft_view_changes": 1.0,
+    "final_dbft_view_changes": 1.0,
+    "dkg_prover_attempts": 0.0,
+    "dkg_prover_average_duration_seconds": null,
+    "latest_common_block_hash": "0x91fd1032daaca9c8f2b1f7dd3c7526a1fe9356964ecab65f9af3c7bf5420e02c",
+    "blocks_checked": 1402,
+    "aggregate_commitment_sha256": "7790337238407f24bef096bb45ef53880420c55dcaf43f1abe6dffb20eed69c3",
+    "reorgs_detected": 0,
+    "polls": 693,
+    "transient_rpc_errors": 0
+  },
+  "process_metrics": {
+    "reth_neox_sync_dbft_view_changes_total": 1.0,
+    "reth_neox_dkg_prover_attempts_total": 2.0,
+    "reth_neox_dkg_canonical_retirements_total": 2.0,
+    "reth_neox_sync_canonical_reorgs_total": 0.0,
+    "reth_neox_dkg_submissions_total": 2.0,
+    "reth_neox_sync_dbft_transitions_rejected_total": 2.0,
+    "reth_neox_dkg_submission_failures_total": 0.0,
+    "reth_neox_dkg_expired_total": 0.0,
+    "reth_neox_dkg_queued_tasks": 0.0,
+    "reth_neox_sync_dbft_peers": 8.0,
+    "reth_neox_dkg_prover_duration_seconds_sum": 383.728982433
+  },
+  "differential_windows": [
+    {
+      "from_height": 0,
+      "to_height": 500,
+      "blocks_checked": 501,
+      "transactions_checked": 0,
+      "receipt_comparisons": 0,
+      "mismatch_count": 0,
+      "status": "ok"
+    },
+    {
+      "from_height": 500,
+      "to_height": 1000,
+      "blocks_checked": 501,
+      "transactions_checked": 0,
+      "receipt_comparisons": 0,
+      "mismatch_count": 0,
+      "status": "ok"
+    },
+    {
+      "from_height": 1000,
+      "to_height": 1750,
+      "blocks_checked": 751,
+      "transactions_checked": 0,
+      "receipt_comparisons": 0,
+      "mismatch_count": 0,
+      "status": "ok"
+    },
+    {
+      "from_height": 1750,
+      "to_height": 2030,
+      "blocks_checked": 281,
+      "transactions_checked": 2,
+      "receipt_comparisons": 12,
+      "mismatch_count": 0,
+      "status": "ok"
+    },
+    {
+      "from_height": 2030,
+      "to_height": 2230,
+      "blocks_checked": 201,
+      "transactions_checked": 12,
+      "receipt_comparisons": 72,
+      "mismatch_count": 0,
+      "status": "ok"
+    },
+    {
+      "from_height": 2230,
+      "to_height": 2440,
+      "blocks_checked": 211,
+      "transactions_checked": 0,
+      "receipt_comparisons": 0,
+      "mismatch_count": 0,
+      "status": "ok"
+    },
+    {
+      "from_height": 2440,
+      "to_height": 2650,
+      "blocks_checked": 211,
+      "transactions_checked": 0,
+      "receipt_comparisons": 0,
+      "mismatch_count": 0,
+      "status": "ok"
+    },
+    {
+      "from_height": 2650,
+      "to_height": 3050,
+      "blocks_checked": 401,
+      "transactions_checked": 0,
+      "receipt_comparisons": 0,
+      "mismatch_count": 0,
+      "status": "ok"
+    },
+    {
+      "from_height": 3050,
+      "to_height": 3400,
+      "blocks_checked": 351,
+      "transactions_checked": 0,
+      "receipt_comparisons": 0,
+      "mismatch_count": 0,
+      "status": "ok"
+    },
+    {
+      "from_height": 3400,
+      "to_height": 3650,
+      "blocks_checked": 251,
+      "transactions_checked": 0,
+      "receipt_comparisons": 0,
+      "mismatch_count": 0,
+      "status": "ok"
+    },
+    {
+      "from_height": 3650,
+      "to_height": 3740,
+      "blocks_checked": 91,
+      "transactions_checked": 0,
+      "receipt_comparisons": 0,
+      "mismatch_count": 0,
+      "status": "ok"
+    }
+  ],
+  "nine_node_checkpoints": [
+    {
+      "height": 2400,
+      "block_hash": "0x6606406189a43e66e497d8e1b7bff73916631be6bc54ac7c4d351572b6be19eb",
+      "round": 1,
+      "aggregate_commitment_sha256": "75838402d5ef8c5d5d042ef9a6b6ce9baad10392cfdd545e3a4ce303e51cfad0"
+    },
+    {
+      "height": 2699,
+      "block_hash": "0x24a01023952cdc47821b581ad1ff67677b55f822f877a1bc394cf3d556f3e30a",
+      "round": 1,
+      "aggregate_commitment_sha256": "75838402d5ef8c5d5d042ef9a6b6ce9baad10392cfdd545e3a4ce303e51cfad0"
+    },
+    {
+      "height": 2700,
+      "block_hash": "0x4851d7100c6904e840f46be40f1aa78084129930b9970da1e41a2d8ddd76be8b",
+      "round": 1,
+      "aggregate_commitment_sha256": "75838402d5ef8c5d5d042ef9a6b6ce9baad10392cfdd545e3a4ce303e51cfad0"
+    },
+    {
+      "height": 2701,
+      "block_hash": "0x0d228c12d3f38b7fd570695c0d5c8b94536ce1f2c8fcd9f671b2f62167142c22",
+      "round": 1,
+      "aggregate_commitment_sha256": "75838402d5ef8c5d5d042ef9a6b6ce9baad10392cfdd545e3a4ce303e51cfad0"
+    },
+    {
+      "height": 3050,
+      "block_hash": "0x92f598895d963d451fd517d3278edfa2a97498d239315dce63a06d7b668ba3a7",
+      "round": 1,
+      "aggregate_commitment_sha256": "75838402d5ef8c5d5d042ef9a6b6ce9baad10392cfdd545e3a4ce303e51cfad0"
+    },
+    {
+      "height": 3599,
+      "block_hash": "0x1fdfb1a6f971b7e8b33e97c37131ad596cbb9d148065cd50798c0b1687e2d246",
+      "round": 1,
+      "aggregate_commitment_sha256": "75838402d5ef8c5d5d042ef9a6b6ce9baad10392cfdd545e3a4ce303e51cfad0"
+    },
+    {
+      "height": 3600,
+      "block_hash": "0xfa2995ab218a8cb092d8fcf8ca935cffa7e5fa2e651152419e2ab856d2a5a3d2",
+      "round": 2,
+      "aggregate_commitment_sha256": "7790337238407f24bef096bb45ef53880420c55dcaf43f1abe6dffb20eed69c3"
+    },
+    {
+      "height": 3601,
+      "block_hash": "0x9a77440cf46b4cc09174f0ad1e58021b825add74f57aa26c2b098b3696da6ad9",
+      "round": 2,
+      "aggregate_commitment_sha256": "7790337238407f24bef096bb45ef53880420c55dcaf43f1abe6dffb20eed69c3"
+    },
+    {
+      "height": 3620,
+      "block_hash": "0xea0f02cd7fd1ad7d3b533c7e3efe4b8c14d010289dddb3c4c0f562a6697de9e9",
+      "round": 2,
+      "aggregate_commitment_sha256": "7790337238407f24bef096bb45ef53880420c55dcaf43f1abe6dffb20eed69c3"
+    },
+    {
+      "height": 3700,
+      "block_hash": "0x8a7f9ba227b78510a7403a620bb80b260cfa2c3ff66e1c8c393e0e0f8d502a42",
+      "round": 2,
+      "aggregate_commitment_sha256": "7790337238407f24bef096bb45ef53880420c55dcaf43f1abe6dffb20eed69c3"
+    }
+  ],
+  "light_checkpoints": {
+    "eth": {
+      "genesis": "0x66805fcb2ad453d31d1b0ccc3a2d79ccc322c5b83063181b8cf326c4d288efc1",
+      "number": 3700,
+      "hash": "0x8a7f9ba227b78510a7403a620bb80b260cfa2c3ff66e1c8c393e0e0f8d502a42"
+    },
+    "rpc": {
+      "genesis": "0x66805fcb2ad453d31d1b0ccc3a2d79ccc322c5b83063181b8cf326c4d288efc1",
+      "number": 3700,
+      "hash": "0x8a7f9ba227b78510a7403a620bb80b260cfa2c3ff66e1c8c393e0e0f8d502a42"
+    }
+  }
+}

@@ -120,10 +120,10 @@ chain_id = 12227332
 # `f0e236838bb334c7c0d29eeca33533ed0cfda254` and remain unchanged through
 # `8509d1a3b4` (compared with `git show FETCH_HEAD:<path>`,
 # which does NOT normalize line endings; an earlier `git diff`-based comparison did normalize
-# CRLF and therefore only proved content equality, not byte equality). The two exporters below
-# are files added by this audit and do not exist in the baseline commit.
+# CRLF and therefore only proved content equality, not byte equality). The exporters live in
+# this repository and run inside the corresponding oracle packages.
 #
-# The vectors are NOT reproducible byte-for-byte: the oracle's `KeyStore.Encrypt` draws a random
+# The dBFT and beacon vectors are deterministic. For the encrypted snapshots, `KeyStore.Encrypt` draws a random
 # AES key per run. Re-running the exporters produces different but self-consistent snapshots,
 # which will NOT match the Rust test constants. Treat the hashes as an integrity record of the
 # snapshot the tests were written against, not as a reproducibility guarantee.
@@ -134,7 +134,40 @@ exporters = [
     "neox_pkcs7_probe_test.go",
     "neox_pkcs7_reachability_test.go",
     "neox_ciphertext_admission_test.go",
+    "beacon/neox_cached_blobs_test.go",
+    "dbft/neox_proposal_test.go",
+    "signing/main.go",
+    "receipt/main.go",
 ]
+
+[neox_geth.cross_implementation_vectors.receipt]
+command = "go run <exporter_dir>/receipt/main.go <fixture_dir>/signing.json"
+fixture = "crates/neox/sdk/tests/fixtures/receipt.json"
+fixture_sha256 = "3b407effe89f49970c96eee42ddacedea5789d757b31309f062910fb781dd5b5"
+rust_test = "matches_geth_transaction_and_receipt_paths_for_all_five_types"
+note = "Synthetic ordered tries for the first five signing samples. Paths are Keccak-256 digests of Geth RLP ProofList values."
+
+[neox_geth.cross_implementation_vectors.signing]
+command = "go run <exporter_dir>/signing/main.go"
+fixture = "crates/neox/sdk/tests/fixtures/signing.json"
+fixture_sha256 = "f0d67a5f7b88ff5b74e10cfc19a6772a893a309b184c544b25d8bb074beaeaad"
+chain_ids = [47763, 12227332]
+transaction_types = [0, 1, 2, 3, 4]
+rust_test = "matches_geth_signing_hash_and_signed_bytes_for_each_network_and_transaction_type"
+
+[neox_geth.cross_implementation_vectors.proposals]
+package = "consensus/dbft"
+test = "TestNeoXProposalVectors"
+rust_test = "geth_signed_blob_proposals_and_recovery_match_both_fork_boundaries"
+heights = [8529999, 8530000, 11387999, 11388000]
+
+[neox_geth.cross_implementation_vectors.cached_blobs]
+package = "eth/protocols/beacon"
+test = "TestNeoXCachedBlobsVector"
+rust_test = "cached_blobs_match_geth_packet_digests_across_pool_and_cache"
+note = "Deterministic RLP payloads with request ID 0x1234 and two EIP-7594 blobs. Message IDs are excluded."
+request_keccak256 = "4e3fa125945c8f9395c42b8bcae4a995e6b5b2f70795c5c85b17bd38d662c65f"
+response_keccak256 = "2ece4e536f4716cd27a6f8fafc16014125d28681f4b886b67cd07ee9db74e171"
 
 [neox_geth.cross_implementation_vectors.tpke]
 path = "docs/neox/vectors/geth-tpke-vectors.json"

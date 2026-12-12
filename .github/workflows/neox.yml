@@ -99,6 +99,27 @@ jobs:
           -p reth-neox-node
           -p neox-rs
           -- -D warnings
+      - name: Test SDK with and without local verification
+        if: matrix.check == 'tests'
+        run: |
+          cargo +stable test --locked -p neox-sdk --no-default-features
+          cargo +stable test --locked -p neox-sdk --features signing
+          cargo +stable test --locked -p neox-sdk --features light
+          cargo +stable test --locked -p neox-sdk --features p2p
+          cargo +stable test --locked -p neox-sdk --features discovery
+          cargo +stable test --locked -p neox-sdk --features kzg
+          cargo +stable test --locked -p neox-sdk --all-features
+      - name: Check SDK dependencies without node test utilities
+        if: matrix.check == 'tests'
+        run: |
+          tree=$(cargo +stable tree --locked -p neox-sdk --all-features -e normal --prefix none)
+          if grep -E '^(reth-(libmdbx|db|mdbx-sys|node-builder|provider|network)|librocksdb-sys|rocksdb) ' <<< "$tree"; then
+            echo "The standalone SDK must build without full node or database dependencies"
+            exit 1
+          fi
+      - name: Lint the SDK and light client
+        if: matrix.check == 'clippy'
+        run: cargo +stable clippy --locked -p neox-sdk --all-targets --all-features -- -D warnings
       - name: Build Neo X binaries
         if: matrix.check == 'build'
         run: cargo +stable build --locked -p neox-rs --bins

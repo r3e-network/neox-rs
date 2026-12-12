@@ -146,6 +146,17 @@ pub trait BlobStore: fmt::Debug + Send + Sync + 'static {
     /// Retrieves the decoded blob data for the given transaction hash.
     fn get(&self, tx: B256) -> Result<Option<Arc<BlobTransactionSidecarVariant>>, BlobStoreError>;
 
+    /// Returns an EIP-7594 sidecar and the blob index matching the versioned hash.
+    ///
+    /// Unlike the engine API, callers can also read the original KZG commitment. Stores
+    /// without a versioned hash lookup can report a cache miss.
+    fn get_eip7594_by_versioned_hash(
+        &self,
+        _hash: B256,
+    ) -> Result<Option<(Arc<BlobTransactionSidecarVariant>, usize)>, BlobStoreError> {
+        Ok(None)
+    }
+
     /// Checks if the given transaction hash is in the blob store.
     fn contains(&self, tx: B256) -> Result<bool, BlobStoreError>;
 

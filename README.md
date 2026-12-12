@@ -16,6 +16,9 @@ Anti-MEV transaction pipeline. `neox-rs` implements that protocol as a Reth node
 so an operator can run an independent Neo X full node that syncs from the public network and
 reproduces canonical block hashes and execution roots.
 
+For application integration and local dBFT header and state-proof verification, see the
+[Neo X Rust SDK and light client](crates/neox/sdk/README.md).
+
 ## Compatibility baseline
 
 The pinned Neo X Geth source and canonical genesis files are the behavior oracle until an independent
@@ -25,8 +28,9 @@ changes.
 
 | Component | Baseline |
 |---|---|
-| Reth | `0e9de4b95dc010d9d54c1ea17884102a9d717669` (`2.8.1`, last commit before the evm2 switch; upstream tip under review `f1cc50e4fcb958ad18007c0fe7c0e49cb1f75e19`) |
-| Neo X Geth | `b51d712adf36544fce939767c9a08a4060117a59` (`bane-main`, `0.7.0-dev`) |
+| Reth | `0e9de4b95dc010d9d54c1ea17884102a9d717669` (`2.8.1`, last commit before the evm2 switch) |
+| Upstream Reth tip under review | `95b1b67496` |
+| Neo X Geth | `3255f57de8526ce8560c602ed9c00fa7703b99df` (`bane-main`, `0.7.1-dev`) |
 | MainNet chain ID | `47763` |
 | T4 TestNet chain ID | `12227332` |
 
@@ -35,36 +39,31 @@ changes.
 - Canonical MainNet and T4 TestNet chain specs, genesis state, fork schedule, and bootnodes.
 - V0/V1/V2 dBFT header codecs, proposer/difficulty checks, and ECDSA + BLS12-381 threshold finality.
 - Neo X system-contract execution hooks and Policy-aware transaction-pool validation.
-- BEACON/2 and dBFT wire protocols with authenticated messages, missing-transaction recovery, timeout
-  view changes, recovery messages, automatic primary proposals, and final block import.
+- BEACON/2, BEACON/3 and dBFT wire protocols with authenticated messages, transaction and blob
+  recovery, timeout view changes, automatic primary proposals, and final block import.
+- V1 `PrepareRequest` carries full signed transactions from MainNet height `8,530,000` and
+  T4 height `11,388,000`. Peers recover missing EIP-7594 blobs by versioned hash over `beacon/3`.
 - Anti-MEV Envelope parsing, current/previous DKG epoch classification, TPKE share verification and
   aggregation, reconstruction with fallback, and blob-sidecar preservation.
 - A managed validator DKG runtime (5-of-7 PVSS, ECIES, share/reshare/recover, epoch rotation) with a
   crash-safe, validator-bound encrypted keystore.
-- The `neox-rs` full-node executable, with recorded MainNet synchronization runs reproducing live Neo X
-  block hashes and execution roots; fresh-datadir, restart-equality, and mixed-client live gates remain open.
-- Neo X RPC behavior for `eth_gasPrice`, `eth_envelopeFee`, `eth_maxEnvelopeGas`, and
-  `eth_getCachedTransaction`, plus Prometheus metrics for the sync and consensus drivers.
+- The `neox-rs` full-node executable, with recorded MainNet synchronization runs reproducing live
+  Neo X block hashes and execution roots.
+- Neo X RPC support includes `eth_gasPrice`, `eth_maxPriorityFeePerGas`, `eth_envelopeFee`,
+  `eth_maxEnvelopeGas`, `eth_getCachedTransaction`, `eth_getBlobSidecars`,
+  `eth_getBlobSidecarByTxHash`, and `neox_dbftStatus`.
 
 ## Status
 
-An independently syncing non-validator full node is operational: it peers over `beacon/2` and
-`dbft/0`, backfills real headers, receives live tip blocks, and reproduces the canonical genesis
-state. dBFT consensus and BLS12-381 threshold verification are exercised against live MainNet blocks.
+A non-validator full node can sync independently using `beacon/2` or `beacon/3` and `dbft/0`.
+The [Neo X development guide](docs/neox/README.md#implemented) records the sync and restart tests.
 
-**Validator mode is pre-release.** Public MainNet/TestNet validator startup requires the explicit
-`--validator.experimental` acknowledgement. The private-network crash/view-change, transaction-inclusion,
-restart/backfill, and whole-cluster restart gates now pass. The live ZK-v1 share calls currently
-revert with `CommitmentInvalid()` in the deployed seven-message verifier, so no DKG epoch transition
-is claimed. Prover delay, transaction replacement, Anti-MEV decryption, controlled-reorg scenarios,
-and an independent protocol/security review remain required before any validator or MainNet release claim. See the
-[remaining release gates](docs/neox/README.md#remaining-release-gates) and the audit record in
-[`docs/neox/reports/`](docs/neox/reports/).
-
-The official `privnet/zk` topology has now passed a nine-client Anti-MEV consensus smoke gate and an
-all-height canonical differential through block `830` (one Reth validator, six Geth validators, and
-two Geth observers). Its DKG transaction window remains a separate release gate; mixed-client DKG
-and validator fault scenarios are not production-qualified.
+**Validator mode is experimental.** Public MainNet and T4 validator startup requires
+`--validator.experimental`. The [mixed-client DKG run](docs/neox/reports/2026-09-10-G8-MIXED-DKG.md)
+advanced the on-chain round from 1 to 2 and checked 1,402 blocks on a private network. The
+[fault-injection report](docs/neox/reports/2026-10-19-FAULT-INJECTION.md) covers the earlier
+validator build. See the [remaining release gates](docs/neox/README.md#remaining-release-gates)
+for the validation still needed on a new candidate.
 
 ## Install
 
@@ -76,8 +75,9 @@ curl -fsSL https://raw.githubusercontent.com/r3e-network/neox-rs/neox/scripts/in
 ```
 
 The installer detects the platform and downloads the matching release bundle from
-[GitHub releases](https://github.com/r3e-network/neox-rs/releases). Every bundle contains `neox-rs`
-and `neox-dkg-migrate`; Linux bundles also contain the Linux-only `neox-dkg-prover`. The installer
+[GitHub releases](https://github.com/r3e-network/neox-rs/releases). Starting with `neox-v2.8.3`,
+all bundles include `neox-light` alongside `neox-rs` and `neox-dkg-migrate`. Linux bundles
+also contain `neox-dkg-prover`. The installer
 verifies the SHA-256 checksum, installs into `~/.neox-rs/bin`, and adds that directory to `PATH` in
 your shell profile. Pass options after `bash -s --`:
 

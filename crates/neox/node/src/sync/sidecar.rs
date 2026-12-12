@@ -1,6 +1,6 @@
 //! Finalized Neo X blob-sidecar synchronization state and validation.
 
-use alloy_eips::eip4844::{env_settings::EnvKzgSettings, BlobTransactionValidationError};
+use alloy_eips::eip4844::BlobTransactionValidationError;
 use alloy_primitives::{B256, B512};
 use reth_ethereum_primitives::{Block, EthPrimitives, PooledTransactionVariant, TransactionSigned};
 use reth_neox_network::{
@@ -862,10 +862,7 @@ pub(super) fn validate_block_sidecars(
     }
     for (transaction_index, (hashes, sidecar)) in blob_hashes.into_iter().zip(sidecars).enumerate()
     {
-        sidecar
-            .clone()
-            .into_variant()
-            .validate(hashes, EnvKzgSettings::Default.get())
+        crate::proposal::validate_sidecar(sidecar, hashes)
             .map_err(|source| SidecarValidationError::Invalid { transaction_index, source })?;
     }
     Ok(())

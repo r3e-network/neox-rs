@@ -103,7 +103,7 @@ def host_target() -> str | None:
 
 def bundle_binaries(target: str) -> tuple[str, ...]:
     """Returns the binaries published for a release target."""
-    binaries = ("neox-rs", "neox-dkg-migrate")
+    binaries = ("neox-rs", "neox-dkg-migrate", "neox-light")
     if target.endswith("-linux-gnu"):
         return (*binaries, "neox-dkg-prover")
     return binaries
@@ -112,7 +112,9 @@ def bundle_binaries(target: str) -> tuple[str, ...]:
 class InstallerHarness:
     """Builds a release-bundle fixture and a fake curl serving it offline."""
 
-    def __init__(self, root: pathlib.Path, target: str, binary_body: str = FAKE_BINARY) -> None:
+    def __init__(
+        self, root: pathlib.Path, target: str, binary_body: str = FAKE_BINARY, *, legacy: bool = False
+    ) -> None:
         self.root = root
         self.target = target
         self.binary_body = binary_body
@@ -127,13 +129,15 @@ class InstallerHarness:
         curl.chmod(0o755)
         self.bundle_name = f"neox-rs-{TEST_VERSION}-{target}"
         self.tarball = self.fixtures / f"{self.bundle_name}.tar.gz"
-        self._build_bundle()
+        self._build_bundle(legacy)
         self._write_api_fixtures()
 
-    def _build_bundle(self) -> None:
+    def _build_bundle(self, legacy: bool) -> None:
         bundle_dir = self.fixtures / self.bundle_name
         bundle_dir.mkdir()
         for binary in bundle_binaries(self.target):
+            if legacy and binary == "neox-light":
+                continue
             path = bundle_dir / binary
             path.write_text(self.binary_body, newline="\n")
             path.chmod(0o755)
@@ -267,7 +271,7 @@ class InstallScriptStaticTest(unittest.TestCase):
             self.assertTrue((harness.install_dir / "neox-dkg-migrate").is_file())
             self.assertFalse((harness.install_dir / "neox-dkg-prover").exists())
             self.assertIn(
-                "installed neox-rs neox-dkg-migrate into", result.stdout
+                "installed neox-rs neox-dkg-migrate neox-light into", result.stdout
             )
 
 
@@ -294,6 +298,14 @@ class InstallScriptEndToEndTest(unittest.TestCase):
         zshenv = self.harness.home / ".zshenv"
         self.assertTrue(zshenv.is_file())
         self.assertIn(str(self.harness.install_dir), zshenv.read_text())
+
+    def test_installs_legacy_bundle_without_light_client(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            harness = InstallerHarness(pathlib.Path(tmp), self.harness.target, legacy=True)
+            result = harness.run("--version", TEST_TAG)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue((harness.install_dir / "neox-rs").is_file())
+            self.assertFalse((harness.install_dir / "neox-light").exists())
 
     def test_no_modify_path_flag_skips_profile_update(self) -> None:
         result = self.harness.run("--no-modify-path")

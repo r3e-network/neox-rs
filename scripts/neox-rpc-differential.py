@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
+import re
 import sys
 import urllib.error
 import urllib.request
@@ -111,13 +113,17 @@ class RpcClient:
                 body = json.load(response)
         except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as error:
             raise RpcFailure(f"{self.url} {method}: {error}") from error
+        if not isinstance(body, dict) or body.get("id") != self.request_id:
+            raise RpcFailure(f"{self.url} {method}: malformed or mismatched RPC response")
         if "error" in body:
             raise RpcFailure(f"{self.url} {method}: {body['error']}")
-        return body.get("result")
+        if body.get("result") is None:
+            raise RpcFailure(f"{self.url} {method}: missing or null result")
+        return body["result"]
 
 
 def quantity(value: object) -> int:
-    if not isinstance(value, str):
+    if not isinstance(value, str) or not re.fullmatch(r"0x(?:0|[1-9a-fA-F][0-9a-fA-F]*)", value):
         raise RpcFailure(f"expected hex quantity, got {value!r}")
     return int(value, 16)
 
@@ -144,14 +150,49 @@ def parse_height(value: str) -> int:
     return int(value, 0)
 
 
+def is_hash(value: object) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"0x[0-9a-fA-F]{64}", value) is not None
+
+
+def validate_block(block: object, height: int, source: str) -> None:
+    if not isinstance(block, dict) or quantity(block.get("number")) != height:
+        raise RpcFailure(f"{source}: expected block at height {height}")
+    for field in ("hash", "parentHash", "stateRoot", "transactionsRoot", "receiptsRoot"):
+        if not is_hash(block.get(field)):
+            raise RpcFailure(f"{source}: missing or malformed {field} at height {height}")
+
+
 def block_transaction_hashes(block: dict[str, object], limit: int) -> list[str]:
     transactions = block.get("transactions")
     if not isinstance(transactions, list):
         raise RpcFailure("execution check requires a block transaction hash list")
     hashes = transactions[:limit]
-    if any(not isinstance(transaction_hash, str) for transaction_hash in hashes):
+    if not all(map(is_hash, hashes)) or len(set(hashes)) != len(hashes):
         raise RpcFailure("execution check requires eth_getBlockByNumber to return hashes")
     return hashes
+
+
+def read_execution_object(
+    client: RpcClient, method: str, tx_hash: str, block: dict[str, object], index: int
+) -> dict[str, object]:
+    return validate_execution_object(client.call(method, [tx_hash]), method, tx_hash, block, index)
+
+
+def validate_execution_object(
+    obj: object, method: str, tx_hash: str, block: dict[str, object], index: int
+) -> dict[str, object]:
+    hash_field = "hash" if method == "eth_getTransactionByHash" else "transactionHash"
+    if (
+        not isinstance(obj, dict)
+        or obj.get(hash_field) != tx_hash
+        or obj.get("blockHash") != block["hash"]
+        or obj.get("blockNumber") != block["number"]
+        or quantity(obj.get("transactionIndex")) != index
+    ):
+        raise RpcFailure(f"{method}: result does not identify transaction {tx_hash} in this block")
+    if hash_field == "transactionHash" and obj.get("status") not in ("0x0", "0x1"):
+        raise RpcFailure(f"{method}: missing or invalid receipt status for {tx_hash}")
+    return obj
 
 
 def compare_rpc_object(
@@ -190,6 +231,12 @@ def main() -> int:
     args = parser.parse_args()
     if args.max_transactions < 0:
         parser.error("--max-transactions cannot be negative")
+    if args.height is not None and args.height < 0:
+        parser.error("--height cannot be negative")
+    if not math.isfinite(args.timeout) or args.timeout <= 0:
+        parser.error("--timeout must be positive and finite")
+    if args.local.rstrip("/") == args.reference.rstrip("/"):
+        parser.error("--local and --reference must identify distinct endpoints")
 
     local = RpcClient(args.local, args.timeout)
     reference = RpcClient(args.reference, args.timeout)
@@ -221,8 +268,8 @@ def main() -> int:
         )
         local_block = local.call("eth_getBlockByNumber", [block_tag, False])
         reference_block = reference.call("eth_getBlockByNumber", [block_tag, False])
-        if not isinstance(local_block, dict) or not isinstance(reference_block, dict):
-            raise RpcFailure(f"block {block_tag} is unavailable on one of the endpoints")
+        validate_block(local_block, height, "local")
+        validate_block(reference_block, height, "reference")
         for field in BLOCK_FIELDS:
             compare(
                 mismatches,
@@ -280,32 +327,25 @@ def main() -> int:
         execution_transactions_checked = 0
         if args.check_execution:
             transaction_hashes = block_transaction_hashes(local_block, args.max_transactions)
-            for transaction_hash in transaction_hashes:
-                local_transaction = local.call("eth_getTransactionByHash", [transaction_hash])
-                reference_transaction = reference.call(
-                    "eth_getTransactionByHash", [transaction_hash]
-                )
-                compare_rpc_object(
-                    mismatches,
-                    "transaction",
-                    transaction_hash,
-                    local_transaction,
-                    reference_transaction,
-                    TRANSACTION_FIELDS,
-                )
-                local_receipt = local.call("eth_getTransactionReceipt", [transaction_hash])
-                reference_receipt = reference.call("eth_getTransactionReceipt", [transaction_hash])
-                compare_rpc_object(
-                    mismatches,
-                    "receipt",
-                    transaction_hash,
-                    local_receipt,
-                    reference_receipt,
-                    RECEIPT_FIELDS,
-                )
+            reference_hashes = block_transaction_hashes(reference_block, args.max_transactions)
+            if transaction_hashes != reference_hashes or len(local_block["transactions"]) != len(
+                reference_block["transactions"]
+            ):
+                raise RpcFailure(f"block {block_tag}: transaction count or sampled hashes differ")
+            for index, tx_hash in enumerate(transaction_hashes):
+                for category, method, fields in (
+                    ("transaction", "eth_getTransactionByHash", TRANSACTION_FIELDS),
+                    ("receipt", "eth_getTransactionReceipt", RECEIPT_FIELDS),
+                ):
+                    compare_rpc_object(
+                        mismatches,
+                        category,
+                        tx_hash,
+                        read_execution_object(local, method, tx_hash, local_block, index),
+                        read_execution_object(reference, method, tx_hash, reference_block, index),
+                        fields,
+                    )
                 execution_transactions_checked += 1
-        else:
-            execution_transactions_checked = 0
     except RpcFailure as error:
         print(json.dumps({"status": "error", "error": str(error)}, indent=2))
         return 2

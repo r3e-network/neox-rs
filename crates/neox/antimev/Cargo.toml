@@ -37,6 +37,7 @@ default = ["std"]
 std = [
     "aes-gcm?/std",
     "alloy-consensus/std",
+    "alloy-eips/std",
     "alloy-primitives/std",
     "cipher/std",
     "ctr?/std",
@@ -64,5 +65,5 @@ std = [
 ]
 
 [dev-dependencies]
-alloy-eips = { workspace = true, features = ["std"] }
+alloy-eips.workspace = true
 tempfile.workspace = true

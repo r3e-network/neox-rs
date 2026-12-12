@@ -6,6 +6,7 @@ must quote the same values so the two documents cannot drift apart (review findi
 
 from __future__ import annotations
 
+import hashlib
 import pathlib
 import tomllib
 import unittest
@@ -53,6 +54,15 @@ class BaselineDocsTest(unittest.TestCase):
         for key in ("mainnet", "testnet"):
             genesis = self.baseline["neox_geth"]["genesis"][key]
             self.assertTrue((ROOT / genesis["path"]).is_file(), genesis["path"])
+
+    def test_sdk_vectors_match_geth_exporter_fingerprints(self) -> None:
+        vectors = self.baseline["neox_geth"]["cross_implementation_vectors"]
+        for key in ("signing", "receipt"):
+            with self.subTest(vector=key):
+                vector = vectors[key]
+                # The Go exporters always emit LF, including on Windows.
+                data = (ROOT / vector["fixture"]).read_text(encoding="utf-8").encode("utf-8")
+                self.assertEqual(hashlib.sha256(data).hexdigest(), vector["fixture_sha256"])
 
 
 if __name__ == "__main__":

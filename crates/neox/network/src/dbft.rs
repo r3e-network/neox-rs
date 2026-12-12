@@ -20,6 +20,7 @@ use std::{
     task::{ready, Context, Poll},
 };
 use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
+use tokio_util::sync::PollSemaphore;
 use tracing::{debug, trace, warn};
 
 /// Maximum payload accepted by Neo X Geth for a `dbft/0` message.
@@ -954,10 +955,11 @@ impl DbftProtocol {
         });
     }
 
-    fn handle_inbound_message(
+    fn deliver_inbound_message(
         &self,
         peer_id: PeerId,
         message: DbftMessage,
+        data_slot: OwnedSemaphorePermit,
     ) -> Result<(), DbftProtocolViolation> {
         // Neo X Geth disconnects only for the outer decode, the witness, the validity range, and a
         // sender outside the validator set (`Pool.verify`), and it ignores the exact finalized-
@@ -1011,7 +1013,7 @@ impl DbftProtocol {
         let message = Arc::new(message);
         // Reserve the complete consensus-delivery path before marking a new hash as cached. A full
         // queue must not turn a valid message into a cache hit that was never delivered.
-        let event = self.reserve_message_event(peer_id, wire_size)?;
+        let event = self.reserve_message_event(peer_id, wire_size, data_slot)?;
         let outcome = match self.cache_message(hash, Arc::clone(&message), &data) {
             Ok(outcome) => outcome,
             Err(error @ DbftProtocolViolation::MessageTooLarge(_)) => return Err(error),
@@ -1068,13 +1070,30 @@ impl DbftProtocol {
     }
 
     #[cfg(test)]
+    fn try_data_slot(&self) -> Result<OwnedSemaphorePermit, DbftProtocolViolation> {
+        Arc::clone(&self.inner.data_slots)
+            .try_acquire_owned()
+            .map_err(|_| DbftProtocolViolation::InboundQueueSaturated)
+    }
+
+    #[cfg(test)]
+    fn handle_inbound_message(
+        &self,
+        peer_id: PeerId,
+        message: DbftMessage,
+    ) -> Result<(), DbftProtocolViolation> {
+        self.deliver_inbound_message(peer_id, message, self.try_data_slot()?)
+    }
+
+    #[cfg(test)]
     fn queue_message_event(
         &self,
         peer_id: PeerId,
         message: Arc<DbftMessage>,
         wire_size: usize,
     ) -> Result<(), DbftProtocolViolation> {
-        self.reserve_message_event(peer_id, wire_size)?.send(peer_id, message);
+        self.reserve_message_event(peer_id, wire_size, self.try_data_slot()?)?
+            .send(peer_id, message);
         Ok(())
     }
 
@@ -1082,11 +1101,9 @@ impl DbftProtocol {
         &self,
         peer_id: PeerId,
         wire_size: usize,
+        data_slot: OwnedSemaphorePermit,
     ) -> Result<ReservedDbftMessageEvent, DbftProtocolViolation> {
         let peer_budget = self.inner.peer_event_budget(peer_id);
-        let data_slot = Arc::clone(&self.inner.data_slots)
-            .try_acquire_owned()
-            .map_err(|_| DbftProtocolViolation::InboundQueueSaturated)?;
         let peer_slot = Arc::clone(&peer_budget.slots)
             .try_acquire_owned()
             .map_err(|_| DbftProtocolViolation::InboundQueueSaturated)?;
@@ -1206,7 +1223,10 @@ impl ConnectionHandler for DbftConnectionHandler {
         let control_events = self.protocol.inner.reserve_control_events();
         let admitted = control_events.is_some();
         let mut connection = DbftConnection {
-            conn,
+            ingress: DbftIngress {
+                conn,
+                slots: PollSemaphore::new(Arc::clone(&self.protocol.inner.data_slots)),
+            },
             protocol: self.protocol,
             peer_id,
             commands,
@@ -1233,7 +1253,7 @@ impl ConnectionHandler for DbftConnectionHandler {
 /// One multiplexed Neo X `dbft/0` stream.
 #[derive(Debug)]
 pub struct DbftConnection {
-    conn: ProtocolConnection,
+    ingress: DbftIngress<ProtocolConnection>,
     protocol: DbftProtocol,
     peer_id: PeerId,
     commands: DbftPeerCommands,
@@ -1265,7 +1285,11 @@ impl DbftConnection {
         Poll::Ready(None)
     }
 
-    fn handle_message(&self, mut frame: BytesMut) -> Result<(), DbftProtocolViolation> {
+    fn handle_message(
+        &self,
+        mut frame: BytesMut,
+        data_slot: OwnedSemaphorePermit,
+    ) -> Result<(), DbftProtocolViolation> {
         if frame.is_empty() {
             return Err(DbftProtocolViolation::EmptyMessage);
         }
@@ -1291,7 +1315,7 @@ impl DbftConnection {
             DbftWireMessageId::Message => {
                 let message = decode_exact::<DbftMessage>(&frame)
                     .map_err(|error| DbftProtocolViolation::InvalidRlp(error.to_string()))?;
-                self.protocol.handle_inbound_message(self.peer_id, message)?;
+                self.protocol.deliver_inbound_message(self.peer_id, message, data_slot)?;
             }
         }
         Ok(())
@@ -1309,14 +1333,35 @@ impl Stream for DbftConnection {
             if let Poll::Ready(Some(command)) = self.command_rx.poll_recv(cx) {
                 return Poll::Ready(Some(command.into_command().encoded()));
             }
-            let Some(frame) = ready!(self.conn.poll_next_unpin(cx)) else {
+            let Some((frame, data_slot)) = ready!(self.ingress.poll_next_unpin(cx)) else {
                 self.closed = true;
                 return Poll::Ready(None);
             };
-            if let Err(reason) = self.handle_message(frame) {
+            if let Err(reason) = self.handle_message(frame, data_slot) {
                 return self.close_with(reason);
             }
         }
+    }
+}
+
+/// Keep frames in the bounded `RLPx` inbox while the shared consensus queue drains.
+/// Local count pressure must not disconnect whichever peer happens to send next.
+#[derive(Debug)]
+struct DbftIngress<S> {
+    conn: S,
+    slots: PollSemaphore,
+}
+
+impl<S: Stream<Item = BytesMut> + Unpin> Stream for DbftIngress<S> {
+    type Item = (BytesMut, OwnedSemaphorePermit);
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let Some(slot) = ready!(self.slots.poll_acquire(cx)) else {
+            return Poll::Ready(None);
+        };
+        // A pending read drops the permit immediately, so idle peers cannot pin capacity.
+        let frame = ready!(self.conn.poll_next_unpin(cx));
+        Poll::Ready(frame.map(|frame| (frame, slot)))
     }
 }
 
@@ -1949,6 +1994,68 @@ mod tests {
             );
         }
         assert_eq!(protocol.inner.cache.lock().unwrap().messages.len(), DBFT_SENDER_CACHE_CAPACITY);
+    }
+
+    #[test]
+    fn ingress_waits_for_capacity_and_wakes_without_consuming_a_frame() {
+        use std::{
+            sync::atomic::{AtomicBool, Ordering},
+            task::{Wake, Waker},
+        };
+
+        #[derive(Default)]
+        struct WakeFlag(AtomicBool);
+        impl Wake for WakeFlag {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+
+        let slots = Arc::new(Semaphore::new(1));
+        let frames = [BytesMut::from(&b"a"[..]), BytesMut::from(&b"b"[..])];
+        let mut ingress = DbftIngress {
+            conn: futures::stream::iter(frames.clone()),
+            slots: PollSemaphore::new(Arc::clone(&slots)),
+        };
+        let flag = Arc::new(WakeFlag::default());
+        let waker = Waker::from(Arc::clone(&flag));
+        let mut cx = Context::from_waker(&waker);
+        let Poll::Ready(Some((first, occupied))) = ingress.poll_next_unpin(&mut cx) else {
+            panic!("first frame should have capacity")
+        };
+        assert_eq!(first, frames[0]);
+        assert!(ingress.poll_next_unpin(&mut cx).is_pending());
+        assert_eq!(ingress.conn.size_hint().0, 1);
+        assert!(!flag.0.load(Ordering::Relaxed));
+
+        drop(occupied);
+        assert!(flag.0.load(Ordering::Relaxed));
+        let Poll::Ready(Some((second, permit))) = ingress.poll_next_unpin(&mut cx) else {
+            panic!("second frame should resume after the first delivery")
+        };
+        assert_eq!(second, frames[1]);
+        drop(permit);
+        assert!(matches!(ingress.poll_next_unpin(&mut cx), Poll::Ready(None)));
+        assert_eq!(slots.available_permits(), 1);
+    }
+
+    #[test]
+    fn idle_and_cancelled_ingress_return_capacity() {
+        let slots = Arc::new(Semaphore::new(1));
+        let mut ingress = DbftIngress {
+            conn: futures::stream::pending(),
+            slots: PollSemaphore::new(Arc::clone(&slots)),
+        };
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+        assert!(ingress.poll_next_unpin(&mut cx).is_pending());
+        assert_eq!(slots.available_permits(), 1);
+
+        let occupied = Arc::clone(&slots).try_acquire_owned().unwrap();
+        assert!(ingress.poll_next_unpin(&mut cx).is_pending());
+        drop(occupied);
+        // The waiter has been woken but the connection closes before its next poll.
+        drop(ingress);
+        assert_eq!(slots.available_permits(), 1);
     }
 
     #[test]

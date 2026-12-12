@@ -73,8 +73,10 @@ pub struct NeoXDkgMetrics {
     pub receipt_check_failures_total: Counter,
     /// Number of missing or reverted receipts that caused replacements.
     pub replacements_total: Counter,
-    /// Number of successful DKG transaction receipts.
+    /// Number of DKG tasks confirmed through a successful receipt lookup.
     pub confirmed_total: Counter,
+    /// Queued tasks retired because their contributions were already in canonical storage.
+    pub canonical_retirements_total: Counter,
     /// Number of tasks that expired before confirmation.
     pub expired_total: Counter,
     /// Wall-clock duration of external prover attempts, in seconds.

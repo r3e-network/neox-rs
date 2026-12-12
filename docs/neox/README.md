@@ -3,6 +3,19 @@
 `neox-rs` is an independent Rust implementation of the Neo X execution and full-node protocol
 built on Reth. The `neox` branch is the integration and default branch.
 
+For Rust applications, offline wallet signing and header verification over RPC, ETH or an archive, see the
+[Neo X SDK and light client](../../crates/neox/sdk/README.md). The standalone
+`neox-light` executable can follow a chain without a full node database. Build with
+`--features cli,discovery` to download headers over ETH/69 using direct peers or Discv4.
+For private networks, pass a trusted `--genesis <FILE>` and explicit RPC, peer or bootnode
+addresses. Custom checkpoints include the genesis hash in the filename.
+The [history sync report](reports/2026-12-12-LIGHT-HISTORY.md) covers HTTP batching,
+checkpoint behavior and the transition between ECDSA and BLS signatures.
+The [ETH history report](reports/2026-12-12-ETH-HISTORY.md) covers continuous peer downloads,
+the MainNet extension fork and T4 checkpoints checked against RPC.
+The [SDK validation report](reports/2026-12-12-SDK-VALIDATION.md) records the MainNet and T4
+checks, signing vectors, portable proofs and peer transport tests.
+
 ## Compatibility baseline
 
 | Component | Baseline |
@@ -185,8 +198,17 @@ relaying ordinary transfers.
 - Canonical MainNet and T4 TestNet chain specs, genesis state, fork schedule, and bootnodes.
 - V0/V1/V2 dBFT header codecs, proposer/difficulty checks, ECDSA and BLS threshold finality.
 - Neo X system-contract execution hooks and Policy-aware transaction-pool validation.
-- BEACON/2 and dBFT wire protocols, authenticated messages, missing-transaction recovery, timeout
-  view changes, recovery messages, automatic primary proposals, and final block import.
+- BEACON/2, BEACON/3 and dBFT wire protocols, authenticated messages, missing-transaction
+  recovery, timeout view changes, recovery messages, automatic primary proposals, and final block
+  import. The [fork boundary tests](reports/2026-12-12-BLOB-RECOVERY.md) compare signed proposals
+  and compact recovery messages with Geth on MainNet and T4.
+- V1 proposal recovery checks the active block blob limit before assembling sidecars. It looks up
+  missing EIP-7594 blobs by versioned hash in the local store before requesting them from peers.
+  The maintenance tick retries local lookups while a proposal is waiting, including when no peer
+  is available. A replacement transaction can supply the same blob. Partial responses preserve
+  transaction and proof order, and stale request IDs cannot complete a later request.
+  The [Geth exporter](vectors/geth-exporter/beacon/neox_cached_blobs_test.go) reproduces the
+  request and response digests used by the two-blob wire test.
 - Oracle-matching propagated-block staleness filtering: a broadcast block more than
   `maxUncleDist` (7) behind the local head is discarded instead of consuming a bounded import
   queue slot. A block above the head whose parent is another seal of the head is backfilled, so
@@ -255,6 +277,10 @@ relaying ordinary transfers.
 
 ## Remaining release gates
 
+- The [2026-12-12 mixed network run](reports/2026-12-12-MIXED-VALIDATION.md) passed the
+  epoch gate on one Rust and six Geth validators over 1,402 blocks (2,404–3,805). Two Geth
+  observers joined the round and commitment checks at selected heights. The RPC and ETH/69
+  light clients independently reached height 3,700 and verified all 14 DKG receipts.
 - The mixed-client DKG epoch gate is implemented and **passed on 2026-09-11** on a
   short-epoch private network with one Reth validator and eight Geth nodes: the on-chain
   `KeyManagement` round advanced 1 → 2, the aggregate commitment was non-empty, 1,402 blocks
@@ -276,7 +302,10 @@ relaying ordinary transfers.
   so this run is recorded as a boot/consensus boundary rather than a second full DKG-epoch claim;
   see [`reports/zk-network-2026-07-20.md`](reports/zk-network-2026-07-20.md).
 - MainNet archive synchronization, metrics, container packaging, and snapshot backup/restore have
-  been exercised. Qualify tracing, pruning, and binary/schema upgrade paths under sustained load.
+  been exercised. The [private-network upgrade exercise](reports/2026-12-12-MIXED-VALIDATION.md)
+  covers tracing while following the tip, minimal mode, a storage-v2 binary upgrade and rollback
+  from a closed snapshot. Long-horizon pruning, schema migration and sustained MainNet load
+  remain separate release checks.
 - `cargo audit` now reports **0 vulnerabilities** after updating `quinn-proto` to 0.11.18 and
   `rustls` to 0.23.46. The user authorized the agent-conducted candidate review in
   [`reports/2026-10-20-SECURITY-REVIEW.md`](reports/2026-10-20-SECURITY-REVIEW.md) as the release
@@ -597,12 +626,23 @@ exports the following Prometheus series in addition to the standard Reth metrics
   `reth_neox_dkg_receipt_checks_total`, `reth_neox_dkg_receipt_check_failures_total`,
   `reth_neox_dkg_replacements_total`, `reth_neox_dkg_confirmed_total`, and
   `reth_neox_dkg_expired_total` distinguish each validator task lifecycle outcome.
+- `reth_neox_dkg_canonical_retirements_total` counts queued tasks removed when the contract
+  already contains the contribution. This can happen before the delayed receipt check.
+  `reth_neox_dkg_confirmed_total` counts successful receipt checks only. Reading a pre-existing
+  contribution at startup does not count as retiring work. These are task events and can recur
+  after a reorganization.
 - `reth_neox_dkg_current_round` and `reth_neox_dkg_queued_tasks` expose the current canonical
   round and outstanding validator work.
 
 Alert on a stalled canonical height, zero protocol peers, sustained rejected-transition growth, or
 unexpected reorg growth. A non-zero stale-transition count is not itself a fault: authenticated
 messages can already be queued when a canonical notification advances the local dBFT round.
+
+When the shared dBFT event queue reaches its message limit, the node waits for a slot before
+reading the next frame from the bounded RLPx inbox. Outbound commands can still run. Per-peer
+quotas, byte limits and RLPx ingress limits remain enforced. A sustained overload can still
+disconnect a peer. The node delivers authenticated retransmissions to the consensus driver even
+when the message is already cached.
 
 ## Mixed-validator DKG gate
 
@@ -620,19 +660,25 @@ scripts/neox-mixed-dkg-e2e.py \
   --geth http://127.0.0.1:8567
 ```
 
-The gate starts only from a settled common DKG round. It then requires all seven clients to advance
-at least three blocks, agree on each checked block hash and execution root, cross the same DKG round,
-and return the identical 128-byte aggregate commitment for the new round. By default it tolerates
-up to 30 transient JSON-RPC poll errors so one or more nodes can be restarted during the run; chain,
-block, peer, height-skew, and commitment disagreements are never treated as transient. Use
-`--no-round-advance` only as a shorter mixed-client sync smoke test, not as the validator release
-gate.
+Give each validator a distinct RPC endpoint. The gate selects the lowest reported head and checks
+the block number, hash, parent hash, state root, transaction root and receipt root on every client.
+It follows every parent link between polls. Round and commitment calls use the agreed block hash
+with `requireCanonical: true`, so clients at slightly different heights read the same state.
+
+By default all seven clients must advance at least three blocks, agree on the starting round and
+its 128-byte commitment, then agree on a later round and its commitment. A round cannot change at
+an unchanged block hash or decrease on a continuous chain. The gate tolerates up to 30 transient
+JSON-RPC poll errors during a restart and counts a height only after the poll succeeds.
+Chain, block, peer, height-skew and commitment disagreements fail the gate immediately.
+`--no-round-advance` skips the commitment checks and is suitable only for a short sync smoke test.
 
 For a lifecycle gate, run the same command with `--allow-reorgs --require-reorg
 --require-transient-recovery` while an external harness restarts one validator and injects a
 controlled testnet reorg. The gate records converged head discontinuities and fails unless both the
 restart outage and at least one common reorganization were observed. A normal epoch gate leaves
-these options disabled so an unexpected reorg remains a hard failure.
+these options disabled so an unexpected reorg remains a hard failure. Even with reorgs enabled,
+clients must agree on the replacement at the last checked height. A disconnected link inside a
+new segment always fails.
 
 To exercise DKG transaction replacement, expose the Reth validator metrics endpoint and add
 `--reth-metrics http://127.0.0.1:19552 --require-replacements`. The gate snapshots

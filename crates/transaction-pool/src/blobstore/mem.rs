@@ -149,6 +149,16 @@ impl BlobStore for InMemoryBlobStore {
         Ok(self.inner.store.read().get(&tx).cloned())
     }
 
+    fn get_eip7594_by_versioned_hash(
+        &self,
+        hash: B256,
+    ) -> Result<Option<(Arc<BlobTransactionSidecarVariant>, usize)>, BlobStoreError> {
+        Ok(self.inner.store.read().values().find_map(|sidecar| {
+            let index = sidecar.as_eip7594()?.versioned_hash_index(&hash)?;
+            Some((Arc::clone(sidecar), index))
+        }))
+    }
+
     fn contains(&self, tx: B256) -> Result<bool, BlobStoreError> {
         Ok(self.inner.store.read().contains_key(&tx))
     }
@@ -339,6 +349,9 @@ mod tests {
 
         let request = vec![eip7594_hash, B256::ZERO, eip4844_hash, eip7594_hash];
         assert_eq!(store.has_versioned_hashes(&request).unwrap(), vec![true, false, true, true]);
+        assert_eq!(store.get_eip7594_by_versioned_hash(eip4844_hash).unwrap(), None);
+        let (found, index) = store.get_eip7594_by_versioned_hash(eip7594_hash).unwrap().unwrap();
+        assert_eq!(found.versioned_hash_index(&eip7594_hash), Some(index));
     }
 
     #[test]

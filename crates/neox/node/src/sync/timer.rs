@@ -2,7 +2,7 @@
 
 use crate::{DbftRoundState, DbftSigner};
 use std::time::Duration;
-use tokio::sync::mpsc;
+use tokio::{sync::mpsc, time::Instant};
 use tracing::debug;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,6 +23,8 @@ pub(super) struct DbftTimer {
     block_period: Duration,
     generation: u64,
     armed: Option<DbftTimeout>,
+    deadline: Option<Instant>,
+    extended: bool,
     sleep: Option<tokio::task::JoinHandle<()>>,
     timeouts: mpsc::UnboundedSender<DbftTimeout>,
     /// Delay of the currently armed timeout, so tests can assert the policy without waiting it
@@ -39,6 +41,8 @@ impl DbftTimer {
                 block_period,
                 generation: 0,
                 armed: None,
+                deadline: None,
+                extended: false,
                 sleep: None,
                 timeouts,
                 #[cfg(test)]
@@ -82,12 +86,50 @@ impl DbftTimer {
         self.arm(height, view, change_view_timeout(self.block_period, new_view));
     }
 
+    /// Add to the original deadline, preserving elapsed time. Keep the existing sleep and
+    /// check the new deadline on wake so that a burst of votes costs no extra task spawns.
+    pub(super) fn extend_for_votes(
+        &mut self,
+        round: &DbftRoundState,
+        local: u8,
+        previous: (u32, u32),
+    ) {
+        let Some(armed) = self.armed else { return };
+        let view = round.current_view();
+        if armed.height != round.height() ||
+            armed.view != view ||
+            round.has_change_view(view, local) ||
+            round.has_any_pre_commit(local) ||
+            round.has_any_commit(local)
+        {
+            return
+        }
+        let (preparations, commits) = round.timer_votes();
+        self.extend(
+            round.quorum() as u32,
+            preparations.saturating_sub(previous.0),
+            commits.saturating_sub(previous.1),
+        );
+    }
+
+    fn extend(&mut self, quorum: u32, preparations: u32, commits: u32) {
+        let extension = (self.block_period.saturating_mul(2) / quorum)
+            .saturating_mul(preparations)
+            .saturating_add((self.block_period.saturating_mul(4) / quorum).saturating_mul(commits));
+        if !extension.is_zero() {
+            self.deadline = self.deadline.and_then(|deadline| deadline.checked_add(extension));
+            self.extended = true;
+        }
+    }
+
     pub(super) fn disarm(&mut self) {
         self.generation = self.generation.wrapping_add(1);
         if let Some(sleep) = self.sleep.take() {
             sleep.abort();
         }
         self.armed = None;
+        self.deadline = None;
+        self.extended = false;
         #[cfg(test)]
         {
             self.armed_delay = None;
@@ -98,10 +140,21 @@ impl DbftTimer {
         if self.armed != Some(timeout) {
             return false
         }
+        if self.extended {
+            let remaining = self.deadline.map_or(Duration::MAX, |deadline| {
+                deadline.saturating_duration_since(Instant::now())
+            });
+            if !remaining.is_zero() {
+                self.arm(timeout.height, timeout.view, remaining);
+                return false
+            }
+        }
         // The fired task is finishing anyway; dropping its handle keeps the timer from holding a
         // completed JoinHandle after the token it delivered is consumed.
         self.sleep = None;
         self.armed = None;
+        self.deadline = None;
+        self.extended = false;
         true
     }
 
@@ -112,13 +165,20 @@ impl DbftTimer {
         }
         let timeout = DbftTimeout { height, view, generation: self.generation };
         self.armed = Some(timeout);
+        let deadline = Instant::now().checked_add(delay);
+        self.deadline = deadline;
+        self.extended = false;
         #[cfg(test)]
         {
             self.armed_delay = Some(delay);
         }
         let timeouts = self.timeouts.clone();
         self.sleep = Some(tokio::spawn(async move {
-            tokio::time::sleep(delay).await;
+            if let Some(deadline) = deadline {
+                tokio::time::sleep_until(deadline).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
             let _ = timeouts.send(timeout);
         }));
         debug!(
@@ -189,6 +249,30 @@ mod tests {
         let period = Duration::from_secs(5);
         assert_eq!(change_view_timeout(period, 1), Duration::from_secs(20));
         assert_eq!(change_view_timeout(period, 2), Duration::from_secs(40));
+    }
+
+    #[tokio::test]
+    async fn votes_extend_the_deadline_without_restarting_the_clock() {
+        let validators = (1..=7).map(alloy_primitives::Address::repeat_byte).collect();
+        let round = crate::DbftRoundState::new(42, validators, true).unwrap();
+        let (mut timer, _) = DbftTimer::channel(Duration::from_secs(5));
+        timer.arm_post_proposal(42, 0);
+        let initial = timer.armed.unwrap();
+        let deadline = timer.deadline.unwrap();
+        timer.extend_for_votes(&round, 2, (0, 0));
+        assert_eq!(timer.deadline, Some(deadline));
+        assert!(!timer.extended);
+        timer.extend(5, 1, 0);
+        assert_eq!(timer.deadline, Some(deadline + Duration::from_secs(2)));
+        timer.extend(5, 0, 1);
+        assert_eq!(timer.deadline, Some(deadline + Duration::from_secs(6)));
+        assert_eq!(timer.armed, Some(initial));
+        assert!(!timer.consume(initial));
+        assert_ne!(timer.armed, Some(initial));
+        assert!(timer.armed_delay.unwrap() > Duration::from_secs(5));
+        timer.arm_contribution(42, 0);
+        assert!(!timer.extended);
+        assert_eq!(timer.armed_delay, Some(Duration::from_secs(5)));
     }
 
     #[tokio::test]

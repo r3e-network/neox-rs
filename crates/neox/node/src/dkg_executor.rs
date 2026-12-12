@@ -229,6 +229,34 @@ impl DkgTaskExecutor {
         actions
     }
 
+    /// Returns the undispatched tail of the current action batch to the queue.
+    ///
+    /// Call this before the next heartbeat if an earlier action aborted dispatch. Never include
+    /// a started prover or submission: those still own their completion callbacks. Receipt checks
+    /// are reissued automatically and expired tasks have already left the queue.
+    pub fn defer_unstarted(&mut self, actions: impl IntoIterator<Item = DkgExecutorAction>) {
+        for action in actions {
+            match action {
+                DkgExecutorAction::Prepare { id, plan } => {
+                    if let Some(task) = self.tasks.get_mut(&id) &&
+                        task.state == DkgExecutionState::Preparing &&
+                        task.plan == plan
+                    {
+                        task.state = DkgExecutionState::Unprepared;
+                    }
+                }
+                DkgExecutorAction::Submit { id, calldata, .. } => {
+                    if let Some(task) = self.tasks.get_mut(&id) &&
+                        matches!(&task.state, DkgExecutionState::Submitting(data) if *data == calldata)
+                    {
+                        task.state = DkgExecutionState::Ready(calldata);
+                    }
+                }
+                DkgExecutorAction::CheckReceipt { .. } | DkgExecutorAction::Expire { .. } => {}
+            }
+        }
+    }
+
     /// Records preparation or proof-generation completion.
     pub fn record_prepared(
         &mut self,
@@ -505,6 +533,59 @@ mod tests {
                 DkgExecutorAction::Prepare { id: reshare_id, plan: reshare },
                 DkgExecutorAction::Prepare { id: share_id, plan: share },
             ]
+        );
+    }
+
+    #[test]
+    fn interrupted_submit_requeues_the_next_proof_without_reproving() {
+        let reshare = DkgTaskPlan { method: DkgContractMethod::Reshare, ..plan(20) };
+        let id = DkgTaskId::from(&reshare);
+        let share = plan(20);
+        let share_id = DkgTaskId::from(&share);
+        let mut executor = DkgTaskExecutor::default();
+        executor.enqueue([reshare, share]);
+        let first = executor.actions_with_preparation_limit(10, 1);
+        assert!(
+            matches!(first.as_slice(), [DkgExecutorAction::Prepare { id: task, .. }] if *task == id)
+        );
+        executor.record_prepared(id, Ok(Bytes::from_static(&[1, 2, 3, 4]))).unwrap();
+
+        let batch = executor.actions_with_preparation_limit(11, 1);
+        assert!(matches!(
+            batch.as_slice(),
+            [DkgExecutorAction::Submit { id: first, .. }, DkgExecutorAction::Prepare { id: next, .. }]
+                if *first == id && *next == share_id
+        ));
+        executor.record_submitted(id, 11, Err("head changed".into())).unwrap();
+        executor.defer_unstarted(batch.iter().skip(1).cloned());
+        assert_eq!(executor.actions_with_preparation_limit(12, 1), batch);
+        assert!(executor.actions_with_preparation_limit(13, 1).is_empty());
+    }
+
+    #[test]
+    fn deferred_submissions_preserve_calldata_and_respect_expiry() {
+        let mut executor = DkgTaskExecutor::default();
+        let first = plan(20);
+        let second = DkgTaskPlan { sender_index: 3, ..plan(20) };
+        let id = DkgTaskId::from(&second);
+        executor.enqueue([first, second]);
+        let mut preparations = executor.actions(10).into_iter();
+        let running = preparations.next().unwrap();
+        executor.defer_unstarted(preparations);
+        let next = executor.actions(11);
+        assert!(
+            matches!(next.as_slice(), [DkgExecutorAction::Prepare { id: task, .. }] if *task == id)
+        );
+        executor.record_prepared(id, Ok(Bytes::from_static(&[4, 3, 2, 1]))).unwrap();
+        let submit = executor.actions(12);
+        assert!(matches!(submit.as_slice(), [DkgExecutorAction::Submit { .. }]));
+        executor.defer_unstarted(submit.clone());
+        assert_eq!(executor.actions(13), submit);
+        executor.defer_unstarted(submit);
+        let DkgExecutorAction::Prepare { id: active, .. } = running else { unreachable!() };
+        assert_eq!(
+            executor.actions(20),
+            vec![DkgExecutorAction::Expire { id: active }, DkgExecutorAction::Expire { id }]
         );
     }
 

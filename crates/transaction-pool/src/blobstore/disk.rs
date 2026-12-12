@@ -272,6 +272,18 @@ impl BlobStore for DiskFileBlobStore {
         self.inner.get_one(tx)
     }
 
+    fn get_eip7594_by_versioned_hash(
+        &self,
+        hash: B256,
+    ) -> Result<Option<(Arc<BlobTransactionSidecarVariant>, usize)>, BlobStoreError> {
+        // Release the index lock before disk I/O. The index can outlive the sidecar.
+        let tx = self.inner.versioned_hashes_to_txhash.lock().get(&hash).copied();
+        let Some(tx) = tx else { return Ok(None) };
+        let Some(sidecar) = self.get(tx)? else { return Ok(None) };
+        let index = sidecar.as_eip7594().and_then(|s| s.versioned_hash_index(&hash));
+        Ok(index.map(|index| (sidecar, index)))
+    }
+
     fn contains(&self, tx: B256) -> Result<bool, BlobStoreError> {
         self.inner.contains(tx)
     }
@@ -1113,6 +1125,10 @@ mod tests {
 
         let v3 = store.get_by_versioned_hashes_v3(&[versioned_hash]).unwrap();
         assert_eq!(v3, vec![Some(expected)]);
+        store.clear_cache();
+        let (found, index) = store.get_eip7594_by_versioned_hash(versioned_hash).unwrap().unwrap();
+        assert_eq!(found.versioned_hash_index(&versioned_hash), Some(index));
+        assert_eq!(store.get_eip7594_by_versioned_hash(B256::ZERO).unwrap(), None);
     }
 
     #[test]
@@ -1139,6 +1155,7 @@ mod tests {
         store.cleanup();
 
         assert_eq!(store.has_versioned_hashes(&[versioned_hash]).unwrap(), vec![false]);
+        assert_eq!(store.get_eip7594_by_versioned_hash(versioned_hash).unwrap(), None);
     }
 
     #[test]

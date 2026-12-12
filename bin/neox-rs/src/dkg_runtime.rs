@@ -1056,7 +1056,16 @@ where
                 return Ok(());
             }
         };
-        reconcile_canonical_local_tasks(pool, machine, config.chain_id, canonical_tasks, height)?;
+        let retired = reconcile_canonical_local_tasks(
+            pool,
+            machine,
+            config.chain_id,
+            canonical_tasks,
+            height,
+        )?;
+        if retired > 0 {
+            metrics.canonical_retirements_total.increment(retired);
+        }
 
         let task_inputs = match DkgTaskInputSnapshot::read(state.as_ref(), &pending) {
             Ok(inputs) => inputs,
@@ -1116,9 +1125,10 @@ where
         poll_preparations(machine, metrics, height, canonical_head, task_inputs).await?;
     }
     let preparation_limit = usize::from(machine.preparations.is_empty());
-    let actions = machine.executor.actions_with_preparation_limit(height, preparation_limit);
-    for action in actions {
-        match action {
+    let mut actions =
+        machine.executor.actions_with_preparation_limit(height, preparation_limit).into_iter();
+    while let Some(action) = actions.next() {
+        let result = match action {
             DkgExecutorAction::Prepare { id, plan } => {
                 let Some(task_inputs) = task_inputs.as_ref() else {
                     eyre::bail!("Neo X DKG executor requested preparation outside an active round");
@@ -1134,7 +1144,7 @@ where
                     },
                     id,
                     &plan,
-                )?;
+                )
             }
             action => {
                 handle_action(
@@ -1149,8 +1159,14 @@ where
                     },
                     action,
                 )
-                .await?;
+                .await
             }
+        };
+        if let Err(error) = result {
+            // A head change preserves the executor and any running prover. Only the undispatched
+            // suffix lacks a worker that could move it out of Preparing or Submitting.
+            machine.executor.defer_unstarted(actions);
+            return Err(error)
         }
     }
     metrics.queued_tasks.set(machine.executor.len() as f64);
@@ -1270,7 +1286,7 @@ fn reconcile_canonical_local_tasks<Pool>(
     chain_id: u64,
     canonical: HashSet<DkgTaskId>,
     height: u64,
-) -> eyre::Result<()>
+) -> eyre::Result<u64>
 where
     Pool: TransactionPool,
 {
@@ -1281,37 +1297,30 @@ where
         info!(target: "neox_rs::dkg", height, "Reset Neo X DKG tasks after a local canonical contribution was detached");
     }
 
-    let completed = canonical
-        .iter()
-        .filter(|id| !machine.canonical_tasks.contains(id))
-        .copied()
-        .collect::<Vec<_>>();
-    for id in completed {
-        retire_canonical_task(pool, machine, id, height);
+    let previous = std::mem::take(&mut machine.canonical_tasks);
+    let mut retired = 0;
+    for &id in canonical.difference(&previous) {
+        retired += u64::from(retire_canonical_task(machine, id, height));
     }
     machine.canonical_tasks = canonical;
-    Ok(())
+    Ok(retired)
 }
 
-fn retire_canonical_task<Pool>(
-    _pool: &Pool,
-    machine: &mut DkgRuntimeMachine,
-    id: DkgTaskId,
-    height: u64,
-) where
-    Pool: TransactionPool,
-{
-    let mut retired = if let Some(preparation) = machine.preparations.remove(&id) {
+/// Only count work still in the executor. A startup snapshot or a receipt that already
+/// completed a task can populate the same contract slot without retiring queued work.
+fn retire_canonical_task(machine: &mut DkgRuntimeMachine, id: DkgTaskId, height: u64) -> bool {
+    let preparing = if let Some(preparation) = machine.preparations.remove(&id) {
         preparation.task.abort();
         true
     } else {
         false
     };
-    retired |= machine.executor.retire(id);
-    retired |= machine.stage_transaction_release(id);
-    if retired {
+    let retired = machine.executor.retire(id);
+    let tracked = machine.stage_transaction_release(id);
+    if retired || preparing || tracked {
         info!(target: "neox_rs::dkg", height, ?id, "Retired Neo X DKG task already present in canonical storage");
     }
+    retired
 }
 
 fn suspend_task_work_at_head<Provider, Pool>(
@@ -2300,18 +2309,40 @@ mod tests {
             .unwrap();
         machine.owned_transactions.insert(id, vec![B256::repeat_byte(0x11)]);
 
-        retire_canonical_task(&NoopTransactionPool::default(), &mut machine, id, 101);
+        let pool = NoopTransactionPool::default();
+        let canonical = HashSet::from([id]);
+        assert_eq!(
+            reconcile_canonical_local_tasks(&pool, &mut machine, 47_763, canonical.clone(), 101)
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            reconcile_canonical_local_tasks(&pool, &mut machine, 47_763, canonical, 102).unwrap(),
+            0
+        );
 
         assert!(machine.executor.is_empty());
         assert!(machine.transactions.reservation(id).is_some());
         assert!(machine.owned_transactions.contains_key(&id));
         assert!(machine.pending_transaction_releases.contains(&id));
 
-        commit_transaction_releases(&NoopTransactionPool::default(), &mut machine);
+        commit_transaction_releases(&pool, &mut machine);
 
         assert_eq!(machine.transactions.reservation(id), None);
         assert!(!machine.owned_transactions.contains_key(&id));
         assert!(!machine.pending_transaction_releases.contains(&id));
+    }
+
+    #[test]
+    fn canonical_snapshot_without_queued_work_does_not_count_as_retirement() {
+        let mut machine = DkgRuntimeMachine::new(47_763).unwrap();
+        let id = DkgTaskId::from(&plan(DkgContractMethod::Reshare, Vec::new()));
+        let pool = NoopTransactionPool::default();
+        let retired =
+            reconcile_canonical_local_tasks(&pool, &mut machine, 47_763, HashSet::from([id]), 101)
+                .unwrap();
+        assert_eq!(retired, 0);
+        assert!(machine.canonical_tasks.contains(&id));
     }
 
     #[test]

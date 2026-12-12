@@ -22,8 +22,53 @@ SPEC.loader.exec_module(DIFF)
 
 class RpcDifferentialTests(unittest.TestCase):
     def test_bounds_block_transaction_hashes(self) -> None:
-        block = {"transactions": ["0x1", "0x2", "0x3"]}
-        self.assertEqual(DIFF.block_transaction_hashes(block, 2), ["0x1", "0x2"])
+        hashes = [f"0x{i:064x}" for i in range(3)]
+        self.assertEqual(DIFF.block_transaction_hashes({"transactions": hashes}, 2), hashes[:2])
+
+    def test_rejects_duplicate_or_malformed_transaction_hashes(self) -> None:
+        tx_hash = "0x" + "11" * 32
+        for hashes in ([tx_hash, tx_hash], ["0x1"], [None]):
+            with self.subTest(hashes=hashes), self.assertRaises(DIFF.RpcFailure):
+                DIFF.block_transaction_hashes({"transactions": hashes}, 2)
+
+    def test_rejects_unavailable_or_misplaced_execution_results(self) -> None:
+        tx_hash = "0x" + "12" * 32
+        block = {"number": "0x15", "hash": "0x" + "34" * 32}
+        for method, key in (
+            ("eth_getTransactionByHash", "hash"),
+            ("eth_getTransactionReceipt", "transactionHash"),
+        ):
+            obj = {
+                key: tx_hash,
+                "blockHash": block["hash"],
+                "blockNumber": block["number"],
+                "transactionIndex": "0x2",
+            }
+            if key == "transactionHash":
+                obj["status"] = "0x1"
+            client = mock.Mock()
+            client.call.return_value = obj
+            self.assertEqual(DIFF.read_execution_object(client, method, tx_hash, block, 2), obj)
+            for result in (None, {}, *({**obj, field: None} for field in obj), {**obj, "transactionIndex": "0x1"}):
+                client.call.return_value = result
+                with self.subTest(method=method, result=result), self.assertRaises(DIFF.RpcFailure):
+                    DIFF.read_execution_object(client, method, tx_hash, block, 2)
+
+    def test_rejects_wrong_block_number_and_missing_roots(self) -> None:
+        header = _FakeClient(4).call("eth_getBlockByNumber", ["0x4", False])
+        for field in ("number", "hash", "stateRoot", "transactionsRoot", "receiptsRoot"):
+            with self.subTest(field=field), self.assertRaises(DIFF.RpcFailure):
+                DIFF.validate_block({**header, field: "0x1"}, 4, "local")
+
+    def test_rejects_null_and_mismatched_rpc_responses(self) -> None:
+        client = DIFF.RpcClient("http://localhost", 1)
+        with mock.patch.object(DIFF.urllib.request, "urlopen"), mock.patch.object(
+            DIFF.json, "load"
+        ) as load:
+            for body in ({"id": 1, "result": None}, {"id": 1, "result": "0x1"}, []):
+                load.return_value = body
+                with self.subTest(body=body), self.assertRaises(DIFF.RpcFailure):
+                    client.call("eth_blockNumber")
 
     def test_rejects_full_transaction_objects(self) -> None:
         with self.assertRaisesRegex(DIFF.RpcFailure, "requires.*hashes"):
@@ -56,8 +101,7 @@ class _FakeClient:
         if method == "eth_chainId":
             return "0xba93"
         if method == "eth_getBlockByNumber":
-            # Identical block fields on both endpoints -> no block mismatch.
-            return {field: "0x0" for field in DIFF.BLOCK_FIELDS}
+            return {**dict.fromkeys(DIFF.BLOCK_FIELDS, "0x" + "12" * 32), "number": params[0]}
         if method in ("eth_gasPrice", "eth_envelopeFee", "eth_maxEnvelopeGas"):
             # Head-dependent; only reached when both endpoints share the head.
             return "0x1"
@@ -68,7 +112,7 @@ class _FakeClient:
         raise AssertionError(f"unexpected method {method}")
 
 
-def _run_main(local_head: int, reference_head: int) -> tuple[dict, _FakeClient, int]:
+def _run_main(local_head: int, reference_head: int) -> tuple[dict, _FakeClient, _FakeClient, int]:
     local = _FakeClient(local_head)
     reference = _FakeClient(reference_head)
     clients = {"local": local, "reference": reference}

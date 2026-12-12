@@ -206,6 +206,10 @@ install_bundle() {
     tar -xzf "$tmpdir/$tarball_name" -C "$tmpdir" ||
         err "failed to extract $tarball_name"
     [ -d "$tmpdir/$bundle" ] || err "bundle directory $bundle missing from the archive"
+    # Bundles before neox-v2.8.3 lack the standalone light client.
+    if [ -f "$tmpdir/$bundle/neox-light" ]; then
+        BINARIES+=(neox-light)
+    fi
     # Validate the whole bundle before installing anything, so a bad archive
     # cannot leave a partial mix of old and new binaries behind.
     local binary

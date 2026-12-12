@@ -968,6 +968,78 @@ struct NeoXRpcContext<Eth, Provider, Pool> {
     sidecars: NeoXSidecarStore,
 }
 
+impl<Eth, Provider, Pool> NeoXRpcContext<Eth, Provider, Pool>
+where
+    Eth: Send + Sync + 'static,
+    Provider: StateProviderFactory
+        + BlockReaderIdExt<Block = reth_ethereum_primitives::Block>
+        + TransactionsProvider<Transaction: Typed2718>
+        + 'static,
+    Pool: Send + Sync + 'static,
+{
+    /// Neo X queries that can run without an Ethereum fee estimator or transaction pool.
+    fn into_read_module(self) -> Result<RpcModule<Self>, jsonrpsee::core::RegisterMethodError> {
+        let mut module = RpcModule::new(self);
+        module.register_method::<RpcResult<Option<DbftNodeInfo>>, _>(
+            "neox_dbftStatus",
+            |_, rpc, _| Ok(rpc.dbft.status()),
+        )?;
+        module.register_async_method::<RpcResult<U256>, _, _>(
+            "eth_envelopeFee",
+            |_, rpc, _| async move { latest_envelope_fee(&rpc.provider, &rpc.chain_spec) },
+        )?;
+        module.register_async_method::<RpcResult<U256>, _, _>(
+            "eth_maxEnvelopeGas",
+            |_, rpc, _| async move {
+                latest_policy_slot(&rpc.provider, POLICY_MAX_ENVELOPE_GAS_LIMIT_SLOT)
+            },
+        )?;
+        module.register_async_method::<RpcResult<Option<Vec<RpcBlobSidecarEntry>>>, _, _>(
+            "eth_getBlobSidecars",
+            |params, rpc, _| async move {
+                let mut seq = params.sequence();
+                let block_id: BlockId = seq.next()?;
+                let full_blob = seq.optional_next::<bool>()?.unwrap_or(true);
+                Ok(load_block_blob_sidecars(&rpc.provider, &rpc.sidecars, block_id, full_blob)
+                    .await)
+            },
+        )?;
+        module.register_async_method::<RpcResult<Option<RpcBlobSidecarEntry>>, _, _>(
+            "eth_getBlobSidecarByTxHash",
+            |params, rpc, _| async move {
+                let mut seq = params.sequence();
+                let tx_hash: B256 = seq.next()?;
+                let full_blob = seq.optional_next::<bool>()?.unwrap_or(true);
+                Ok(load_tx_blob_sidecar(&rpc.provider, &rpc.sidecars, tx_hash, full_blob).await)
+            },
+        )?;
+        module.register_async_method::<RpcResult<Option<Bytes>>, _, _>(
+            "eth_getCachedTransaction",
+            |params, rpc, _| async move {
+                let (nonce, signature): (U64, Bytes) = params.parse()?;
+                let nonce = nonce.to::<u64>();
+                let sender = recover_cache_request_sender(nonce, &signature)?;
+                let Some(cache) = rpc.amev_cache.as_ref() else { return Ok(None) };
+
+                let state_nonce = rpc
+                    .provider
+                    .latest()
+                    .map_err(policy_rpc_error)?
+                    .basic_account(&sender)
+                    .map_err(policy_rpc_error)?
+                    .map(|account| account.nonce)
+                    .unwrap_or_default();
+                if nonce < state_nonce {
+                    cache.remove(sender, nonce);
+                    return Ok(None)
+                }
+                Ok(cache.get(sender, nonce))
+            },
+        )?;
+        Ok(module)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 struct RpcBlobSidecarEntry {
@@ -1335,7 +1407,7 @@ fn main() {
                 .node(neox_node)
                 .extend_rpc_modules(move |ctx| {
                     let amev_cache = enable_amev_cache.then(|| Arc::new(AntiMevCache::default()));
-                    let mut module = RpcModule::new(NeoXRpcContext {
+                    let mut module = NeoXRpcContext {
                         eth_api: ctx.registry.eth_api().clone(),
                         provider: ctx.provider().clone(),
                         pool: ctx.pool().clone(),
@@ -1343,11 +1415,7 @@ fn main() {
                         chain_spec: Arc::clone(&rpc_chain_spec),
                         dbft: rpc_dbft.clone(),
                         sidecars: rpc_sidecars.clone(),
-                    });
-                    module.register_method::<RpcResult<Option<DbftNodeInfo>>, _>(
-                        "neox_dbftStatus",
-                        |_, rpc, _| Ok(rpc.dbft.status()),
-                    )?;
+                    }.into_read_module()?;
                     module.register_async_method::<RpcResult<U256>, _, _>(
                         "eth_gasPrice",
                         |_, rpc, _| async move {
@@ -1379,74 +1447,6 @@ fn main() {
                                 .await
                                 .map_err(policy_rpc_error)?;
                             Ok(policy_priority_fee(suggested, minimum_tip))
-                        },
-                    )?;
-                    module.register_async_method::<RpcResult<U256>, _, _>(
-                        "eth_envelopeFee",
-                        |_, rpc, _| async move {
-                            latest_envelope_fee(&rpc.provider, &rpc.chain_spec)
-                        },
-                    )?;
-                    module.register_async_method::<RpcResult<U256>, _, _>(
-                        "eth_maxEnvelopeGas",
-                        |_, rpc, _| async move {
-                            latest_policy_slot(
-                                &rpc.provider,
-                                POLICY_MAX_ENVELOPE_GAS_LIMIT_SLOT,
-                            )
-                        },
-                    )?;
-                    module.register_async_method::<RpcResult<Option<Vec<RpcBlobSidecarEntry>>>, _, _>(
-                        "eth_getBlobSidecars",
-                        |params, rpc, _| async move {
-                            let mut seq = params.sequence();
-                            let block_id: BlockId = seq.next()?;
-                            let full_blob = seq.optional_next::<bool>()?.unwrap_or(true);
-                            Ok(load_block_blob_sidecars(
-                                &rpc.provider,
-                                &rpc.sidecars,
-                                block_id,
-                                full_blob,
-                            )
-                            .await)
-                        },
-                    )?;
-                    module.register_async_method::<RpcResult<Option<RpcBlobSidecarEntry>>, _, _>(
-                        "eth_getBlobSidecarByTxHash",
-                        |params, rpc, _| async move {
-                            let mut seq = params.sequence();
-                            let tx_hash: B256 = seq.next()?;
-                            let full_blob = seq.optional_next::<bool>()?.unwrap_or(true);
-                            Ok(load_tx_blob_sidecar(
-                                &rpc.provider,
-                                &rpc.sidecars,
-                                tx_hash,
-                                full_blob,
-                            )
-                            .await)
-                        },
-                    )?;
-                    module.register_async_method::<RpcResult<Option<Bytes>>, _, _>(
-                        "eth_getCachedTransaction",
-                        |params, rpc, _| async move {
-                            let (nonce, signature): (U64, Bytes) = params.parse()?;
-                            let nonce = nonce.to::<u64>();
-                            let sender = recover_cache_request_sender(nonce, &signature)?;
-                            let Some(cache) = rpc.amev_cache.as_ref() else { return Ok(None) };
-
-                            let state_nonce = rpc
-                                .provider
-                                .latest()
-                                .map_err(policy_rpc_error)?
-                                .basic_account(&sender)
-                                .map_err(policy_rpc_error)?
-                                .map(|account| account.nonce)
-                                .unwrap_or_default();
-                            if nonce < state_nonce {
-                                cache.remove(sender, nonce);
-                                return Ok(None)
-                            }
-                            Ok(cache.get(sender, nonce))
                         },
                     )?;
                     module.register_async_method::<RpcResult<B256>, _, _>(
@@ -2118,6 +2118,13 @@ mod tests {
 
         let watch_only =
             DbftNodeInfo { height: 100, view: 0, index: -1, role: DbftRole::WatchOnly };
+        let backup = DbftNodeInfo { role: DbftRole::Backup, ..primary };
+        for snapshot in [Some(primary), Some(backup), Some(watch_only), None] {
+            let wire = serde_json::to_value(snapshot).unwrap();
+            let decoded: Option<neox_sdk::DbftStatus> =
+                serde_json::from_value(wire.clone()).unwrap();
+            assert_eq!(serde_json::to_value(decoded).unwrap(), wire);
+        }
         assert_eq!(
             serde_json::to_value(watch_only).unwrap(),
             serde_json::json!({
@@ -2203,6 +2210,114 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rpc_sdk_reads_node_extensions_over_http() {
+        use alloy_consensus::TxEip4844;
+        use alloy_eips::eip7594::BlobTransactionSidecarEip7594;
+        use reth_ethereum_primitives::{Block, BlockBody, Transaction, TransactionSigned};
+        use reth_neox_node::DbftRole;
+        use reth_provider::test_utils::{ExtendedAccount, MockEthProvider};
+
+        let spec = NeoXChainSpec::mainnet().unwrap();
+        let provider = MockEthProvider::<EthPrimitives>::new();
+        let dir = tempfile::tempdir().unwrap();
+        let sidecars = NeoXSidecarStore::open(dir.path()).unwrap();
+        let tx = TransactionSigned::new_unhashed(
+            Transaction::Eip4844(TxEip4844::default()),
+            Signature::test_signature(),
+        );
+        let hash = *tx.tx_hash();
+        let block = Block {
+            header: alloy_consensus::Header { number: 8_530_000, ..Default::default() },
+            body: BlockBody { transactions: vec![tx], ..Default::default() },
+        };
+        let block_hash = block.header.hash_slow();
+        provider.add_block(block_hash, block);
+        let sidecar = BlobTransactionSidecarEip7594::new(
+            vec![Blob::repeat_byte(0x12)],
+            vec![Bytes48::repeat_byte(0x34)],
+            vec![Bytes48::repeat_byte(0x56); 128],
+        );
+        sidecars.insert(block_hash, vec![BeaconBlobSidecar::Eip7594(sidecar)]).unwrap();
+        provider.add_account(
+            POLICY_PROXY_ADDRESS,
+            ExtendedAccount::new(0, U256::ZERO).extend_storage([
+                (policy_storage_key(POLICY_ENVELOPE_FEE_SLOT).into(), U256::from(7)),
+                (policy_storage_key(POLICY_MAX_ENVELOPE_GAS_LIMIT_SLOT).into(), U256::from(42_000)),
+            ]),
+        );
+        let cache = Arc::new(AntiMevCache::default());
+        let signature = Signature::test_signature();
+        let sender = recover_cache_request_sender(42, &signature.as_bytes()).unwrap();
+        let cached = Bytes::from_static(&[1, 2, 3]);
+        cache.insert(sender, 42, cached.clone());
+        let (dbft, _events) = DbftProtocol::new(8_530_000);
+        let mut module = NeoXRpcContext {
+            eth_api: (),
+            pool: (),
+            amev_cache: Some(cache),
+            chain_spec: spec.clone(),
+            dbft: dbft.clone(),
+            provider,
+            sidecars,
+        }
+        .into_read_module()
+        .unwrap();
+        // Only the standard Ethereum methods used by the SDK handshake are fixtures.
+        module
+            .register_method("eth_chainId", |_, rpc, _| {
+                RpcResult::Ok(U64::from(rpc.chain_spec.inner.chain.id()))
+            })
+            .unwrap();
+        module
+            .register_method("eth_getHeaderByNumber", |params, rpc, _| {
+                assert_eq!(params.one::<U64>()?, U64::ZERO);
+                RpcResult::Ok(neox_sdk::Header::new(
+                    rpc.chain_spec.inner.genesis_header.clone_header(),
+                ))
+            })
+            .unwrap();
+        let server =
+            jsonrpsee::server::ServerBuilder::default().build("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", server.local_addr().unwrap());
+        let handle = server.start(module);
+        let sdk = neox_sdk::NeoX::connect(&url, spec).await.unwrap();
+        assert_eq!(sdk.dbft_status().await.unwrap(), None);
+        dbft.update_status(Some(DbftNodeInfo {
+            height: 8_530_001,
+            view: 2,
+            index: -1,
+            role: DbftRole::WatchOnly,
+        }));
+        assert_eq!(
+            sdk.dbft_status().await.unwrap(),
+            Some(neox_sdk::DbftStatus {
+                height: 8_530_001,
+                view: 2,
+                index: -1,
+                role: neox_sdk::DbftRole::WatchOnly,
+            })
+        );
+        dbft.deactivate();
+        assert_eq!(sdk.dbft_status().await.unwrap(), None);
+        assert_eq!(sdk.envelope_fee().await.unwrap(), U256::from(7));
+        assert_eq!(sdk.max_envelope_gas().await.unwrap(), U256::from(42_000));
+        assert_eq!(sdk.cached_transaction(42, &signature).await.unwrap(), Some(cached));
+        assert_eq!(sdk.cached_transaction(43, &signature).await.unwrap(), None);
+        let rows =
+            sdk.blob_sidecars(BlockId::Hash(block_hash.into()), false).await.unwrap().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].tx_hash, hash);
+        assert_eq!(rows[0].blob_sidecar.blobs[0].as_ref(), &[0x12; 32]);
+        let row = sdk.blob_sidecar_by_tx_hash(hash, true).await.unwrap().unwrap();
+        assert_eq!(row.block_hash, block_hash);
+        assert_eq!(row.blob_sidecar.blobs[0].len(), 131_072);
+        assert_eq!(row.blob_sidecar.proofs.len(), 128);
+        assert_eq!(sdk.blob_sidecar_by_tx_hash(B256::ZERO, true).await.unwrap(), None);
+        handle.stop().unwrap();
+        handle.stopped().await;
+    }
+
+    #[tokio::test]
     async fn rpc_blob_sidecar_formatting_and_store_lookup_match_geth() {
         use alloy_consensus::TxEip4844;
         use alloy_eips::{eip4844::BlobTransactionSidecar, eip7594::BlobTransactionSidecarEip7594};
@@ -2246,6 +2361,10 @@ mod tests {
         let v1_entry = build_rpc_blob_sidecar(block_hash, 12, tx_hash, sidecar_7594.clone(), false);
         let v1_json = serde_json::to_value(&v1_entry).unwrap();
         assert_eq!(v1_json["blobSidecar"]["proofs"].as_array().unwrap().len(), 128);
+        for wire in [full_json, truncated_json, v1_json] {
+            let decoded: neox_sdk::BlobSidecarEntry = serde_json::from_value(wire.clone()).unwrap();
+            assert_eq!(serde_json::to_value(decoded).unwrap(), wire);
+        }
 
         let dir = tempfile::tempdir().unwrap();
         let store = NeoXSidecarStore::open(dir.path()).unwrap();

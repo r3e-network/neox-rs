@@ -90,7 +90,7 @@ jobs:
     permissions:
       contents: read
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
         include:
           - target: x86_64-unknown-linux-gnu
@@ -145,7 +145,8 @@ jobs:
           TARGET: ${{ matrix.target }}
         run: |
           cargo +stable build --locked --profile maxperf --target "$TARGET" \
-            -p neox-rs --bin neox-rs --bin neox-dkg-migrate
+            -p neox-rs --bin neox-rs --bin neox-dkg-migrate \
+            -p neox-sdk --features neox-sdk/cli,neox-sdk/discovery --bin neox-light
       - name: Test and build DKG prover
         if: runner.os == 'Linux'
         env:
@@ -174,6 +175,7 @@ jobs:
           mkdir -p "$bundle_dir"
 
           install -m 755 "$binary_dir/neox-rs" "$bundle_dir/neox-rs"
+          install -m 755 "$binary_dir/neox-light" "$bundle_dir/neox-light"
           install -m 755 "$binary_dir/neox-dkg-migrate" "$bundle_dir/neox-dkg-migrate"
           if [[ "$TARGET" == *-linux-gnu ]]; then
             install -m 755 "$binary_dir/neox-dkg-prover" "$bundle_dir/neox-dkg-prover"
@@ -181,6 +183,7 @@ jobs:
           cp LICENSE-APACHE LICENSE-MIT README.md "$bundle_dir/"
           cp -R LICENSES "$bundle_dir/LICENSES"
           cp docs/neox/README.md "$bundle_dir/NEOX-README.md"
+          cp crates/neox/sdk/README.md "$bundle_dir/NEOX-SDK.md"
           cp docs/neox/dkg-prover-manifest.example.json "$bundle_dir/"
           cp docs/neox/source-baseline.toml "$bundle_dir/"
           mkdir -p "$bundle_dir/ops"
@@ -190,6 +193,10 @@ jobs:
           git rev-parse HEAD > "$bundle_dir/SOURCE_COMMIT"
 
           "$bundle_dir/neox-rs" --version
+          "$bundle_dir/neox-light" --version
+          "$bundle_dir/neox-light" --help > "$RUNNER_TEMP/neox-light-help.txt"
+          grep -q -- '--discover' "$RUNNER_TEMP/neox-light-help.txt"
+          grep -q -- '--genesis' "$RUNNER_TEMP/neox-light-help.txt"
           "$bundle_dir/neox-dkg-migrate" --help >/dev/null
           python3 "$bundle_dir/ops/neox-health-notify.py" --help >/dev/null
           if [[ "$TARGET" == *-linux-gnu ]]; then

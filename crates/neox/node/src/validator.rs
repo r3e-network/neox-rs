@@ -173,6 +173,8 @@ pub enum DbftVerifiedCommitSeal {
 #[derive(Debug, Clone, Default)]
 struct ViewState {
     proposal: Option<Arc<DbftMessage>>,
+    /// Matching responses at arrival, including those received before the primary request.
+    timed_responses: u32,
     responses: HashMap<u8, B256>,
     pre_commits: HashMap<u8, DbftPreCommit>,
     pre_block_envelope_count: Option<usize>,
@@ -181,7 +183,7 @@ struct ViewState {
     verified_seal: Option<DbftVerifiedCommitSeal>,
 }
 
-/// Deterministic watch-only state machine for one Neo X block height.
+/// Deterministic dBFT state machine for one Neo X block height.
 #[derive(Debug, Clone)]
 pub struct DbftRoundState {
     height: u64,
@@ -190,6 +192,9 @@ pub struct DbftRoundState {
     anti_mev: bool,
     prepare_request_extension: bool,
     current_view: u8,
+    /// Includes authenticated messages ignored while changing views, as in Geth's
+    /// `LastSeenMessage`.
+    last_seen: Vec<Option<u8>>,
     views: HashMap<u8, ViewState>,
     /// Each validator's latest authenticated `ChangeView` request: `(target view, message)`.
     ///
@@ -222,6 +227,7 @@ impl DbftRoundState {
         views.insert(0, ViewState::default());
         Ok(Self {
             height,
+            last_seen: vec![None; validators.len()],
             validators,
             quorum,
             anti_mev,
@@ -312,6 +318,16 @@ impl DbftRoundState {
         self.views.get(&view)?.proposal.as_ref()
     }
 
+    /// Counts eligible preparations and contributions separately because Geth extends the
+    /// timeout by different amounts. Recovered votes count once, just like direct votes.
+    pub(crate) fn timer_votes(&self) -> (u32, u32) {
+        let Some(state) = self.views.get(&self.current_view) else { return (0, 0) };
+        (
+            state.timed_responses + u32::from(state.proposal.is_some()),
+            (state.pre_commits.len() + state.commits.len()) as u32,
+        )
+    }
+
     /// Returns whether this validator already contributed Anti-MEV shares for the view.
     pub fn has_pre_commit(&self, view: u8, validator_index: u8) -> bool {
         self.views.get(&view).is_some_and(|state| state.pre_commits.contains_key(&validator_index))
@@ -354,13 +370,20 @@ impl DbftRoundState {
             let index = *index as u8;
             let committed = self.has_any_pre_commit(index) || self.has_any_commit(index);
             let seen_in_view = index == local_index ||
-                self.messages.keys().any(|key| {
-                    let (message_view, _, validator_index) = *key;
-                    validator_index == index && message_view >= view
-                });
+                self.last_seen[usize::from(index)].is_some_and(|last| last >= view);
             committed || !seen_in_view
         });
-        committed_or_failed.count() > maximum_faulty
+        committed_or_failed.take(maximum_faulty + 1).count() > maximum_faulty
+    }
+
+    /// A local validator can resume preparations during a view change only when the
+    /// committed or unreachable validators already exceed the fault threshold.
+    pub(crate) fn accepts_preparations(&self, view: u8, local_index: u8) -> bool {
+        view == self.current_view &&
+            !self.has_any_pre_commit(local_index) &&
+            !self.has_any_commit(local_index) &&
+            (!self.has_change_view(view, local_index) ||
+                self.more_than_f_committed_or_failed(view, local_index))
     }
 
     /// Compacts the authenticated state Geth advertises in a `RecoveryMessage`.
@@ -396,7 +419,10 @@ impl DbftRoundState {
             }
         }
 
-        if self.has_any_pre_commit(local_index) {
+        // Geth's optional RLP fields may be omitted only at the end of the list. Without
+        // a proposal, the empty hash/request placeholders preceding PreCommits cannot decode.
+        if self.has_pre_commit(self.current_view, local_index) && recovery.prepare_request.is_some()
+        {
             add_recovery_contributions(&mut recovery, &self.messages, DbftMessageType::PreCommit)?;
         }
         if self.has_any_commit(local_index) {
@@ -559,6 +585,15 @@ impl DbftRoundState {
         &mut self,
         message: Arc<DbftMessage>,
     ) -> Result<DbftRoundProgress, DbftStateError> {
+        self.process_with_local_index(message, None)
+    }
+
+    /// Applies Geth's validator-specific view rules to both direct and recovered messages.
+    pub(crate) fn process_with_local_index(
+        &mut self,
+        message: Arc<DbftMessage>,
+        local_index: Option<u8>,
+    ) -> Result<DbftRoundProgress, DbftStateError> {
         message.verify_witness().map_err(|error| DbftStateError::Protocol(format!("{error:?}")))?;
         if message.valid_block_end != self.height || message.valid_block_start > self.height {
             return Err(DbftStateError::WrongHeight {
@@ -610,6 +645,26 @@ impl DbftRoundState {
             _ => {}
         }
 
+        let last = &mut self.last_seen[index];
+        *last = Some(last.map_or(data.view_number, |view| view.max(data.view_number)));
+        if let Some(local) = local_index {
+            let locked = self.has_any_pre_commit(local) || self.has_any_commit(local);
+            match data.message_type {
+                DbftMessageType::ChangeView if locked => return Ok(DbftRoundProgress::Accepted),
+                DbftMessageType::RecoveryMessage
+                    if locked && data.view_number > self.current_view =>
+                {
+                    return Ok(DbftRoundProgress::Accepted)
+                }
+                DbftMessageType::PrepareResponse
+                    if self.has_change_view(self.current_view, local) &&
+                        !self.more_than_f_committed_or_failed(self.current_view, local) =>
+                {
+                    return Ok(DbftRoundProgress::Accepted)
+                }
+                _ => {}
+            }
+        }
         let hash = message.hash();
         let seen_key = (data.view_number, data.message_type, data.validator_index);
         // ChangeView requests are exempt from the seen map: the reference supersedes each
@@ -651,7 +706,10 @@ impl DbftRoundState {
                 let should_process = match recovered_data.message_type {
                     DbftMessageType::ChangeView => recover_change_views,
                     DbftMessageType::PrepareRequest | DbftMessageType::PrepareResponse => {
-                        recovery_view == next.current_view
+                        recovery_view == next.current_view &&
+                            local_index.is_none_or(|local| {
+                                next.accepts_preparations(recovery_view, local)
+                            })
                     }
                     DbftMessageType::PreCommit | DbftMessageType::Commit => {
                         recovery_view <= next.current_view
@@ -661,7 +719,7 @@ impl DbftRoundState {
                 if !should_process {
                     continue;
                 }
-                let progress = next.process(Arc::new(recovered))?;
+                let progress = next.process_with_local_index(Arc::new(recovered), local_index)?;
                 if !matches!(progress, DbftRoundProgress::Accepted | DbftRoundProgress::Duplicate) {
                     result = progress;
                 }
@@ -725,11 +783,15 @@ impl DbftRoundState {
                 if index == primary {
                     return Err(DbftStateError::PrimarySentPrepareResponse(data.validator_index));
                 }
-                self.views
-                    .entry(data.view_number)
-                    .or_default()
-                    .responses
-                    .insert(data.validator_index, response.preparation_hash);
+                let state = self.views.entry(data.view_number).or_default();
+                if state
+                    .proposal
+                    .as_ref()
+                    .is_none_or(|proposal| proposal.hash() == response.preparation_hash)
+                {
+                    state.timed_responses += 1;
+                }
+                state.responses.insert(data.validator_index, response.preparation_hash);
                 Ok(self.progress(data.view_number))
             }
             DbftDecodedPayload::PreCommit(pre_commit) => {
@@ -1750,6 +1812,114 @@ mod tests {
         );
         assert!(round.has_change_view(0, validator_index));
         assert!(!round.has_change_view(1, validator_index));
+    }
+
+    #[test]
+    fn view_change_filters_late_responses_until_more_than_f_have_precommitted() {
+        let validators = validators();
+        let accounts = validators.iter().map(|validator| validator.account).collect();
+        let mut round = DbftRoundState::new(42, accounts, true).unwrap();
+        let local = 2;
+        let change = DbftChangeView::new(123_456_789, DbftChangeViewReason::Timeout);
+        for (index, validator) in validators.iter().enumerate() {
+            let message = if index == usize::from(local) {
+                signed_message(validator, 42, local, 0, DbftMessageType::ChangeView, &change)
+            } else {
+                signed_message(
+                    validator,
+                    42,
+                    index as u8,
+                    0,
+                    DbftMessageType::RecoveryRequest,
+                    &DbftRecoveryRequest { timestamp_ns: 1 },
+                )
+            };
+            round.process_with_local_index(message, Some(local)).unwrap();
+        }
+        let response = signed_message(
+            &validators[1],
+            42,
+            1,
+            0,
+            DbftMessageType::PrepareResponse,
+            &DbftPrepareResponse { preparation_hash: B256::repeat_byte(1) },
+        );
+        let mut observer = round.clone();
+        observer.process(Arc::clone(&response)).unwrap();
+        assert!(observer.message(0, DbftMessageType::PrepareResponse, 1).is_some());
+
+        let pre_commit = DbftPreCommit::from_data(Bytes::from(vec![0_u8; 8])).unwrap();
+        for index in [3, 4, 5] {
+            assert!(!round.accepts_preparations(0, local));
+            round.process_with_local_index(Arc::clone(&response), Some(local)).unwrap();
+            assert!(round.message(0, DbftMessageType::PrepareResponse, 1).is_none());
+            round
+                .process_with_local_index(
+                    signed_message(
+                        &validators[index],
+                        42,
+                        index as u8,
+                        0,
+                        DbftMessageType::PreCommit,
+                        &pre_commit,
+                    ),
+                    Some(local),
+                )
+                .unwrap();
+        }
+        assert!(round.accepts_preparations(0, local));
+        assert_eq!(round.timer_votes(), (0, 3));
+        round.process_with_local_index(Arc::clone(&response), Some(local)).unwrap();
+        assert_eq!(round.timer_votes(), (1, 3));
+        round.process_with_local_index(response, Some(local)).unwrap();
+        assert_eq!(round.timer_votes(), (1, 3));
+        assert!(round.message(0, DbftMessageType::PrepareResponse, 1).is_some());
+    }
+
+    #[test]
+    fn precommit_locks_view_for_direct_and_recovered_change_views() {
+        let validators = validators();
+        let accounts = validators.iter().map(|validator| validator.account).collect();
+        let mut round = DbftRoundState::new(42, accounts, true).unwrap();
+        let mut observer = round.clone();
+        let pre_commit = DbftPreCommit::from_data(Bytes::from(vec![0_u8; 8])).unwrap();
+        round
+            .process(signed_message(
+                &validators[2],
+                42,
+                2,
+                0,
+                DbftMessageType::PreCommit,
+                &pre_commit,
+            ))
+            .unwrap();
+        assert!(!round.accepts_preparations(0, 2));
+        // During restart the proposal can arrive after our own precommit. Geth cannot
+        // decode a recovery list with empty intermediate optionals.
+        assert_eq!(round.recovery_message(2).unwrap(), DbftRecoveryMessage::new());
+        let change = DbftChangeView::new(123_456_789, DbftChangeViewReason::Timeout);
+        for index in [0, 1, 3, 4, 5] {
+            let message = signed_message(
+                &validators[index],
+                42,
+                index as u8,
+                0,
+                DbftMessageType::ChangeView,
+                &change,
+            );
+            observer.process(Arc::clone(&message)).unwrap();
+            round.process_with_local_index(message, Some(2)).unwrap();
+        }
+        assert_eq!(observer.current_view(), 1);
+        assert_eq!(round.current_view(), 0);
+        let recovery = observer.recovery_message(1).unwrap();
+        let message =
+            signed_message(&validators[1], 42, 1, 1, DbftMessageType::RecoveryMessage, &recovery);
+        let mut backup = DbftRoundState::new(42, round.validators().to_vec(), true).unwrap();
+        backup.process_with_local_index(Arc::clone(&message), Some(2)).unwrap();
+        assert_eq!(backup.current_view(), 1);
+        round.process_with_local_index(message, Some(2)).unwrap();
+        assert_eq!(round.current_view(), 0);
     }
 
     #[test]

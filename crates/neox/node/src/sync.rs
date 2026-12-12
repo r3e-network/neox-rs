@@ -18,11 +18,7 @@ use crate::{
     DbftStateError, DkgShareEpoch, EnvelopeDkgEpoch, PrimaryProposal, PrimaryProposalAttributes,
     PrimaryProposalError, VerifiedProposal,
 };
-use alloy_consensus::{Header, Transaction as _};
-use alloy_eips::{
-    eip4844::kzg_to_versioned_hash,
-    eip7594::{BlobTransactionSidecarVariant, CELLS_PER_EXT_BLOB},
-};
+use alloy_consensus::Header;
 use alloy_primitives::{Bytes, B256, B512, U256};
 use alloy_rpc_types_engine::ForkchoiceState;
 use futures::StreamExt;
@@ -233,12 +229,24 @@ fn spawn_propagated_block_importer(
     sender
 }
 
+fn propagated_block_matches_head(header: &Header, canonical: BeaconLocalStatus) -> bool {
+    header.number == canonical.head_number && header.hash_slow() == canonical.head
+}
+
+/// Returns a backfill target only when the importer cannot accept the packet.
 fn enqueue_propagated_block(
     sender: &mpsc::Sender<PropagatedBlockJob>,
     peer_id: alloy_primitives::B512,
     packet: NewBlockPacket,
-) -> bool {
-    sender.try_send(PropagatedBlockJob { peer_id, packet }).is_ok()
+    canonical: BeaconLocalStatus,
+) -> Option<DescendantSyncTarget> {
+    if propagated_block_matches_head(&packet.block.header, canonical) {
+        return None
+    }
+    // The importer seals each direct child, so avoid hashing it here on a successful enqueue.
+    let rejected = sender.try_send(PropagatedBlockJob { peer_id, packet }).err()?.into_inner();
+    let header = rejected.packet.block.header;
+    Some(DescendantSyncTarget { hash: header.hash_slow(), number: header.number })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -624,14 +632,13 @@ where
     let mut sidecars = SidecarSync::new(sidecar_store);
     let mut dbft_round = None;
     let proposal_evm = NeoXEvmConfig::new(Arc::clone(&chain_spec));
-    let (mut proposal_recovery, mut proposal_results_rx, mut cached_blob_results_rx) =
-        ProposalRecovery::channel(
-            provider.clone(),
-            beacon.clone(),
-            NeoXConsensus::new(Arc::clone(&chain_spec)),
-            proposal_evm.clone(),
-            Arc::clone(&chain_spec),
-        );
+    let (mut proposal_recovery, mut proposal_results_rx) = ProposalRecovery::channel(
+        provider.clone(),
+        beacon.clone(),
+        NeoXConsensus::new(Arc::clone(&chain_spec)),
+        proposal_evm.clone(),
+        Arc::clone(&chain_spec),
+    );
     let (primary_results_tx, mut primary_results_rx) = mpsc::unbounded_channel();
     let (mut anti_mev, mut reconstruction_results_rx) =
         AntiMevReconstructor::channel(provider.clone(), proposal_evm.clone());
@@ -883,7 +890,7 @@ where
             }
             _ = maintenance.tick() => {
                 sidecars.expire_requests(&beacon);
-                proposal_recovery.expire_requests(dbft_round.as_ref());
+                proposal_recovery.expire_requests(dbft_round.as_ref(), &pool);
                 let local = beacon.status();
                 match canonical_head_matches_status(&provider, local) {
                     Ok(true) => {
@@ -1054,10 +1061,13 @@ where
                     builds: &mut primary_builds,
                 });
             }
-            result = cached_blob_results_rx.recv() => {
-                let Some(result) = result else {
-                    warn!(target: "neox::validator", "Neo X CachedBlobs validation channel closed");
-                    return
+            Some(result) = proposal_recovery.blob_jobs.join_next(), if !proposal_recovery.blob_jobs.is_empty() => {
+                let result = match result {
+                    Ok(result) => result,
+                    Err(error) => {
+                        warn!(target: "neox::validator", %error, "Neo X blob recovery worker failed");
+                        continue;
+                    }
                 };
                 let head = beacon.status();
                 let _ = park_local_dbft_round(
@@ -1463,7 +1473,9 @@ fn process_dbft_messages<Pool, Provider>(
         let previous_view = round.current_view();
         let previous_proposal = round.proposal(previous_view).map(|proposal| proposal.hash());
         let received = Arc::clone(&message);
-        let result = round.process(message);
+        let local_index = signer.and_then(|signer| signer.validator_index(round.validators()));
+        let previous_votes = round.timer_votes();
+        let result = round.process_with_local_index(message, local_index);
         match &result {
             Ok(DbftRoundProgress::Duplicate | DbftRoundProgress::Accepted) => {
                 metrics.dbft_transitions_accepted_total.increment(1);
@@ -1510,6 +1522,11 @@ fn process_dbft_messages<Pool, Provider>(
             }
         }
         if let Ok(progress) = &result {
+            if let Some(local) = local_index &&
+                previous_view == round.current_view()
+            {
+                dbft_timer.extend_for_votes(round, local, previous_votes);
+            }
             maybe_publish_consensus_contribution(
                 round,
                 progress,
@@ -1536,7 +1553,7 @@ fn process_dbft_messages<Pool, Provider>(
         if result.is_err() {
             continue;
         }
-        maybe_respond_to_recovery_request(round, &received, signer, dbft);
+        maybe_respond_to_recovery_request(round, previous_view, &received, signer, dbft);
 
         let active_view = round.current_view();
         if active_view != previous_view {
@@ -1544,6 +1561,9 @@ fn process_dbft_messages<Pool, Provider>(
             verified_proposals.clear();
             anti_mev.clear();
             dbft_timer.reset(Some(round), signer);
+            if let Some(local) = local_index {
+                dbft_timer.extend_for_votes(round, local, (0, 0));
+            }
             maybe_schedule_primary_proposal(PrimaryProposalScheduleContext {
                 round: Some(round),
                 signer,
@@ -1601,14 +1621,14 @@ fn process_dbft_messages<Pool, Provider>(
     }
 }
 
-/// Canonical notifications can advance the active round while an already-authenticated message
-/// for the preceding height is still queued. Neo X Geth treats this exact case as a harmless late
-/// message; all other height errors remain protocol-significant.
+/// Authenticated preparations can outlive their height or view in the receive queue.
+/// Geth ignores these late votes. A later view is handled separately by the replay cache.
 fn is_stale_dbft_transition(error: &DbftStateError) -> bool {
-    matches!(
-        error,
-        DbftStateError::WrongHeight { expected, end, .. } if end < expected
-    )
+    match error {
+        DbftStateError::WrongHeight { expected, end, .. } => end < expected,
+        DbftStateError::WrongView { expected, actual } => actual < expected,
+        _ => false,
+    }
 }
 
 const fn is_future_dbft_message(round_height: u64, message_height: u64) -> bool {
@@ -1797,7 +1817,9 @@ fn handle_proposal_verification<Provider>(
 
     let Some(signer) = signer else { return };
     let Some(local_index) = signer.validator_index(round.validators()) else { return };
-    if usize::from(local_index) == round.primary_index(verification.view) {
+    if usize::from(local_index) == round.primary_index(verification.view) ||
+        !round.accepts_preparations(verification.view, local_index)
+    {
         return;
     }
     let response = DbftPrepareResponse { preparation_hash: verification.proposal_hash };
@@ -2025,7 +2047,7 @@ fn maybe_publish_antimev_precommit(
     };
     let Some(signer) = signer else { return };
     let Some(local_index) = signer.validator_index(round.validators()) else { return };
-    if round.has_pre_commit(view, local_index) {
+    if !round.accepts_preparations(view, local_index) {
         return;
     }
     let Some(proposal_hash) = round.proposal(view).map(|proposal| proposal.hash()) else { return };
@@ -2142,7 +2164,10 @@ fn maybe_publish_antimev_commit(
     let view = *view;
     let Some(signer) = signer else { return };
     let Some(local_index) = signer.validator_index(round.validators()) else { return };
-    if round.has_commit(view, local_index) {
+    if view != round.current_view() ||
+        !round.has_pre_commit(view, local_index) ||
+        round.has_any_commit(local_index)
+    {
         return;
     }
     let Some(header) = round.final_header(view) else {
@@ -2219,6 +2244,9 @@ fn maybe_publish_pre_antimev_commit(
     }
     let Some(signer) = signer else { return };
     let Some(local_index) = signer.validator_index(round.validators()) else { return };
+    if !round.accepts_preparations(view, local_index) {
+        return;
+    }
     let Some(verified) = verified_proposals.get(&proposal_hash) else {
         debug!(target: "neox::validator", view, %proposal_hash, "Waiting for local proposal execution before signing Neo X commit");
         return;
@@ -2527,6 +2555,11 @@ fn publish_local_change_view(
     };
     let height = round.height();
     let view = round.current_view();
+    if round.has_any_pre_commit(local_index) || round.has_any_commit(local_index) {
+        publish_recovery_message(round, signer, dbft);
+        timer.arm_recovery(height, view);
+        return LocalChangeViewOutcome::default();
+    }
     let Some(next_view) = view.checked_add(1) else {
         warn!(target: "neox::validator", block_number = height, "Cannot advance Neo X dBFT past the maximum view");
         return LocalChangeViewOutcome::default();
@@ -2650,19 +2683,22 @@ const fn proposal_rejection_reason(error: &DbftProposalError) -> DbftChangeViewR
 
 fn maybe_respond_to_recovery_request(
     round: &DbftRoundState,
+    previous_view: u8,
     request: &reth_neox_network::DbftMessage,
     signer: Option<&DbftSigner>,
     dbft: &DbftProtocol,
 ) {
     let Some(signer) = signer else { return };
     let Ok(data) = request.consensus_data() else { return };
-    if data.message_type != DbftMessageType::RecoveryRequest ||
-        data.view_number > round.current_view()
-    {
-        return;
-    }
     let Some(local_index) = signer.validator_index(round.validators()) else { return };
     let committed = round.has_any_pre_commit(local_index) || round.has_any_commit(local_index);
+    // A stale ChangeView is a recovery request. A locked validator also resends its
+    // contributions when a peer asks it to leave its current view.
+    match data.message_type {
+        DbftMessageType::RecoveryRequest if data.view_number <= previous_view => {}
+        DbftMessageType::ChangeView if committed || data.view_number < previous_view => {}
+        _ => return,
+    }
     if !recovery_response_allowed(
         round.validators().len(),
         data.validator_index,
@@ -2890,6 +2926,7 @@ fn handle_primary_proposal<Provider>(
         return;
     };
     if usize::from(local_index) != round.primary_index(result.view) ||
+        !round.accepts_preparations(result.view, local_index) ||
         round.proposal(result.view).is_some()
     {
         debug!(target: "neox::producer", block_number = result.height, view = result.view, "Discarded superseded local primary proposal");
@@ -3267,11 +3304,9 @@ fn handle_beacon_event<Pool, Provider>(
                 }
                 return
             }
-            let fallback_target = DescendantSyncTarget {
-                hash: packet.block.header.hash_slow(),
-                number: block_number,
-            };
-            if !enqueue_propagated_block(propagated_blocks, peer_id, *packet) {
+            if let Some(fallback_target) =
+                enqueue_propagated_block(propagated_blocks, peer_id, *packet, local)
+            {
                 warn!(target: "neox::sync", %peer_id, block_number, capacity = PROPAGATED_BLOCK_QUEUE_CAPACITY, "Propagated Neo X import queue is full; falling back to descendant backfill");
                 if let Some(request) =
                     descendant_sync_targets.observe(peer_id, fallback_target, local, Instant::now())
@@ -3347,113 +3382,59 @@ fn handle_beacon_event<Pool, Provider>(
     }
 }
 
-fn serve_get_cached_blobs<Pool>(
+fn cached_blobs_bundle(
+    hashes: &[B256],
+    blob_cache: &std::sync::Mutex<proposal_recovery::CachedBlobCache>,
+    store: &dyn reth_transaction_pool::blobstore::BlobStore,
+) -> CachedBlobsBundle {
+    let mut bundle = CachedBlobsBundle::default();
+    let mut total_bytes = 0;
+    let mut seen = alloy_primitives::map::B256Set::default();
+    for &hash in hashes.iter().take(MAX_CACHED_BLOB_LOOKUPS) {
+        if bundle.blobs.len() >= MAX_CACHED_BLOBS_SERVE ||
+            total_bytes >= CACHED_BLOBS_SOFT_RESPONSE_LIMIT
+        {
+            break;
+        }
+        if !seen.insert(hash) {
+            continue;
+        }
+        // Keep request order across cache and pool hits. Release the lock before disk I/O.
+        let mut append = |entry: &crate::CachedBlobEntry| {
+            total_bytes += entry.commitment.len() +
+                entry.blob.len() +
+                std::mem::size_of_val(entry.cell_proofs.as_slice());
+            bundle.commitments.push(Bytes::copy_from_slice(entry.commitment.as_slice()));
+            bundle.blobs.push(Bytes::copy_from_slice(entry.blob.as_slice()));
+            bundle
+                .proofs
+                .extend(entry.cell_proofs.iter().map(|p| Bytes::copy_from_slice(p.as_slice())));
+        };
+        {
+            let cache = blob_cache.lock().expect("cached blob cache lock poisoned");
+            if let Some(entry) = cache.get(&hash) {
+                append(entry);
+                continue;
+            }
+        }
+        if let Some(entry) = proposal_recovery::pool_blob(store, hash) {
+            append(&entry);
+        }
+    }
+    bundle
+}
+
+fn serve_get_cached_blobs<Pool: TransactionPool + 'static>(
     peer_id: B512,
     request: GetCachedBlobs,
     pool: Pool,
     blob_cache: Arc<std::sync::Mutex<proposal_recovery::CachedBlobCache>>,
     beacon: BeaconProtocol,
-    _permit: OwnedSemaphorePermit,
-) where
-    Pool: TransactionPool<
-            Transaction: PoolTransaction<
-                Consensus = TransactionSigned,
-                Pooled = PooledTransactionVariant,
-            >,
-        > + 'static,
-{
+    permit: OwnedSemaphorePermit,
+) {
     tokio::task::spawn_blocking(move || {
-        let _permit = _permit;
-        let mut deduped = Vec::with_capacity(request.hashes.len().min(MAX_CACHED_BLOB_LOOKUPS));
-        let mut seen = HashSet::new();
-        for hash in request.hashes {
-            if deduped.len() >= MAX_CACHED_BLOB_LOOKUPS {
-                break;
-            }
-            if seen.insert(hash) {
-                deduped.push(hash);
-            }
-        }
-
-        let mut bundle = CachedBlobsBundle::default();
-        let mut total_bytes = 0usize;
-        let mut remaining = HashSet::new();
-
-        if !deduped.is_empty() {
-            let cache = blob_cache.lock().expect("cached blob cache lock poisoned");
-            for hash in &deduped {
-                if bundle.blobs.len() >= MAX_CACHED_BLOBS_SERVE ||
-                    total_bytes >= CACHED_BLOBS_SOFT_RESPONSE_LIMIT
-                {
-                    break;
-                }
-                if let Some(entry) = cache.get(hash) {
-                    let item_size =
-                        entry.commitment.len() + entry.blob.len() + entry.cell_proofs.len() * 48;
-                    total_bytes = total_bytes.saturating_add(item_size);
-                    bundle.commitments.push(Bytes::copy_from_slice(entry.commitment.as_slice()));
-                    bundle.blobs.push(Bytes::copy_from_slice(entry.blob.as_slice()));
-                    bundle.proofs.extend(
-                        entry.cell_proofs.iter().map(|p| Bytes::copy_from_slice(p.as_slice())),
-                    );
-                } else {
-                    remaining.insert(*hash);
-                }
-            }
-        }
-
-        if !remaining.is_empty() &&
-            bundle.blobs.len() < MAX_CACHED_BLOBS_SERVE &&
-            total_bytes < CACHED_BLOBS_SOFT_RESPONSE_LIMIT
-        {
-            let all = pool.all_transactions();
-            let mut served_from_pool = HashSet::new();
-            'outer: for pool_tx in all.pending.into_iter().chain(all.queued) {
-                let Some(hashes) = pool_tx.transaction.blob_versioned_hashes() else {
-                    continue;
-                };
-                if !hashes.iter().any(|h| remaining.contains(h) && !served_from_pool.contains(h)) {
-                    continue;
-                }
-                let Ok(Some(sidecar)) = pool.get_blob(*pool_tx.hash()) else {
-                    continue;
-                };
-                let BlobTransactionSidecarVariant::Eip7594(eip7594) = sidecar.as_ref() else {
-                    continue;
-                };
-                for index in 0..eip7594.blobs.len() {
-                    if bundle.blobs.len() >= MAX_CACHED_BLOBS_SERVE ||
-                        total_bytes >= CACHED_BLOBS_SOFT_RESPONSE_LIMIT
-                    {
-                        break 'outer;
-                    }
-                    let Some(commitment) = eip7594.commitments.get(index) else {
-                        continue;
-                    };
-                    let Some(blob) = eip7594.blobs.get(index) else {
-                        continue;
-                    };
-                    let offset = index.saturating_mul(CELLS_PER_EXT_BLOB);
-                    let Some(proofs) = eip7594.cell_proofs.get(offset..offset + CELLS_PER_EXT_BLOB)
-                    else {
-                        continue;
-                    };
-                    let vhash = kzg_to_versioned_hash(commitment.as_slice());
-                    if remaining.remove(&vhash) && served_from_pool.insert(vhash) {
-                        let item_size = commitment.len() + blob.len() + proofs.len() * 48;
-                        total_bytes = total_bytes.saturating_add(item_size);
-                        bundle.commitments.push(Bytes::copy_from_slice(commitment.as_slice()));
-                        bundle.blobs.push(Bytes::copy_from_slice(blob.as_slice()));
-                        bundle
-                            .proofs
-                            .extend(proofs.iter().map(|p| Bytes::copy_from_slice(p.as_slice())));
-                    }
-                }
-                if remaining.is_empty() {
-                    break;
-                }
-            }
-        }
+        let _permit = permit;
+        let bundle = cached_blobs_bundle(&request.hashes, &blob_cache, pool.blob_store().as_ref());
 
         let response = cached_blobs_response(request.request_id, bundle);
         if !beacon.send(peer_id, BeaconCommand::CachedBlobs(response)) {
@@ -3473,6 +3454,10 @@ async fn import_propagated_block(
     match disposition {
         PropagatedBlockDisposition::DirectChild | PropagatedBlockDisposition::Gap => {}
         PropagatedBlockDisposition::CompetingFinalized => {
+            // Another peer's copy may have finalized while this packet waited in the queue.
+            if propagated_block_matches_head(&packet.block.header, canonical) {
+                return
+            }
             warn!(
                 target: "neox::sync",
                 %peer_id,
@@ -4008,7 +3993,7 @@ mod tests {
     }
 
     #[test]
-    fn only_prior_height_dbft_transitions_are_stale() {
+    fn only_prior_heights_and_views_are_stale() {
         assert!(is_stale_dbft_transition(&DbftStateError::WrongHeight {
             expected: 43,
             start: 0,
@@ -4020,6 +4005,8 @@ mod tests {
             end: 44,
         }));
         assert!(!is_stale_dbft_transition(&DbftStateError::WrongView { expected: 1, actual: 2 }));
+        assert!(is_stale_dbft_transition(&DbftStateError::WrongView { expected: 1, actual: 0 }));
+        assert!(!is_stale_dbft_transition(&DbftStateError::WrongView { expected: 1, actual: 1 }));
     }
 
     #[test]
@@ -4515,9 +4502,20 @@ mod tests {
             total_difficulty: U256::from(number),
         };
         let peer = B512::repeat_byte(0x11);
-        assert!(enqueue_propagated_block(&sender, peer, packet(1)));
-        assert!(enqueue_propagated_block(&sender, peer, packet(2)));
-        assert!(!enqueue_propagated_block(&sender, peer, packet(3)));
+        let canonical = beacon_status(packet(1).block.header.hash_slow(), 1, 1);
+        assert_eq!(enqueue_propagated_block(&sender, peer, packet(1), canonical), None);
+        assert_eq!(sender.capacity(), 2);
+        let mut sibling = packet(1);
+        sibling.block.header.parent_hash = B256::repeat_byte(0x22);
+        assert_eq!(enqueue_propagated_block(&sender, peer, sibling, canonical), None);
+        assert_eq!(sender.capacity(), 1);
+        assert_eq!(enqueue_propagated_block(&sender, peer, packet(2), canonical), None);
+        assert_eq!(sender.capacity(), 0);
+        assert_eq!(enqueue_propagated_block(&sender, peer, packet(1), canonical), None);
+        assert_eq!(
+            enqueue_propagated_block(&sender, peer, packet(3), canonical),
+            Some(DescendantSyncTarget { hash: packet(3).block.header.hash_slow(), number: 3 })
+        );
     }
 
     #[test]

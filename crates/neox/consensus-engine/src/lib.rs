@@ -26,17 +26,18 @@ use reth_neox_consensus::{
     bft_honest_node_count, ecdsa_seal_hash, validate_header as validate_dbft_header,
     validate_proposal_primary, DbftExtra, DbftExtraError, DbftExtraPrefix, DbftValidationError,
     ExtraVersion, SignatureScheme, DIFFICULTY_IN_TURN, DIFFICULTY_OUT_OF_TURN, ECDSA_SIGNATURE_LEN,
-    HASHABLE_EXTRA_V0_LEN, HASHABLE_EXTRA_V1_LEN,
+    HASHABLE_EXTRA_V0_LEN, HASHABLE_EXTRA_V1_LEN, THRESHOLD_PUBLIC_KEY_LEN,
+    THRESHOLD_SIGNATURE_LEN,
 };
 use reth_primitives_traits::{Block, NodePrimitives, RecoveredBlock, SealedBlock, SealedHeader};
 use thiserror::Error;
 
-/// Largest valid Neo X dBFT extraData payload (V1/V2 ECDSA fallback form).
-/// Returns the largest dBFT extra-data payload for a configured validator count.
+/// Largest V1/V2 dBFT payload across both signing schemes for this validator count.
 pub const fn max_dbft_extra_data_size(validator_count: usize) -> usize {
-    HASHABLE_EXTRA_V1_LEN +
-        validator_count * 20 +
-        bft_honest_node_count(validator_count) * ECDSA_SIGNATURE_LEN
+    // A single-validator network has a shorter ECDSA witness than the fixed BLS witness.
+    let ecdsa = validator_count * 20 + bft_honest_node_count(validator_count) * ECDSA_SIGNATURE_LEN;
+    let threshold = THRESHOLD_PUBLIC_KEY_LEN + THRESHOLD_SIGNATURE_LEN;
+    HASHABLE_EXTRA_V1_LEN + if ecdsa > threshold { ecdsa } else { threshold }
 }
 
 /// `MainNet`'s seven-validator extra-data bound, retained for callers that need a static limit.
@@ -539,10 +540,14 @@ mod tests {
     use k256::ecdsa::SigningKey;
     use reth_chainspec::{EthereumHardfork, ForkCondition};
     use reth_neox_chainspec::{GOVERNANCE_REWARD_ADDRESS, NEOX_VALIDATOR_COUNT};
-    use reth_neox_consensus::{
-        next_consensus_hash, DIFFICULTY_IN_TURN, DIFFICULTY_OUT_OF_TURN, THRESHOLD_PUBLIC_KEY_LEN,
-        THRESHOLD_SIGNATURE_LEN,
-    };
+    use reth_neox_consensus::{next_consensus_hash, DIFFICULTY_IN_TURN, DIFFICULTY_OUT_OF_TURN};
+
+    #[test]
+    fn extra_data_limit_covers_the_larger_witness() {
+        assert_eq!(max_dbft_extra_data_size(1), 178);
+        assert_eq!(max_dbft_extra_data_size(4), 309);
+        assert_eq!(MAX_DBFT_EXTRA_DATA_SIZE, 499);
+    }
 
     fn unsealed_mainnet_block_one(chain_spec: &NeoXChainSpec) -> SealedHeader<Header> {
         let parent = &chain_spec.inner.genesis_header;
