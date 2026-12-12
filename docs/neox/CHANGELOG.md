@@ -3,7 +3,21 @@
 Neo X release history for `neox-rs`, the Neo X execution and full-node client built on Reth. Reth's
 own version history is upstream; this file tracks the Neo X layer.
 
-## neox-v2.8.2 - 2026-12-12
+## neox-v2.8.3 - 2026-12-12
+
+The [release notes](releases/neox-v2.8.3.md) cover changes since the last published release,
+`neox-v2.8.1`, including the protocol updates from the unpublished `neox-v2.8.2` tag.
+The Reth base remains `0e9de4b95d` (2.8.1) and the Neo X Geth oracle remains `3255f57de852`.
+
+- Added the `neox-sdk` Rust library with JSON-RPC, external signing, dBFT header verification,
+  state and inclusion proofs, and optional KZG verification.
+- Added `neox-light` to Linux and Apple Silicon bundles. It supports RPC and ETH/69 header sync,
+  Discv4 discovery, custom genesis files and checkpoint restart.
+- Improved dBFT backpressure, proposal and blob recovery, view changes and DKG retries.
+  Added [mixed-client validation](reports/2026-12-12-MIXED-VALIDATION.md) and
+  [public header verification results](reports/2026-12-12-ETH-HISTORY.md).
+
+## neox-v2.8.2 - 2026-12-12 (tag only)
 
 Reth base `0e9de4b95d` (2.8.1, unchanged), Neo X Geth oracle `3255f57de852` (`bane-main`,
 `0.7.1-dev`). Release notes: [`releases/neox-v2.8.2.md`](releases/neox-v2.8.2.md).
